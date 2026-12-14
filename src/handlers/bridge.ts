@@ -1,5 +1,5 @@
 import type { Router } from '@songloft/plugin-sdk';
-import { BridgeService, type SpeakerQueueEntry } from '../bridge/service';
+import { BridgeService, type ResolvedSpeakerSong, type SpeakerQueueEntry } from '../bridge/service';
 import type { SearchResultSong } from '../music/types';
 import { parseJsonBody } from '../system/body';
 import { StarlightError } from '../system/errors';
@@ -17,6 +17,7 @@ interface SongBody {
 
 interface SongsBody {
   songs?: unknown;
+  prepare_audio?: boolean;
 }
 
 interface PlayBody {
@@ -113,12 +114,41 @@ function hostSongIdOf(song: Record<string, unknown>, playbackUrl: string): numbe
   return matched ? Number(matched[1]) : 0;
 }
 
+/** Only copy an identity for the platform lyric API. Never trust URL fields or pass on the supplied object. */
+function preparedLyricSource(value: unknown): ResolvedSpeakerSong['lyric_source'] {
+  const source = objectField(value);
+  const info = objectField(source?.songInfo);
+  const platform = stringField(source?.platform);
+  if (!info || !['kw', 'kg', 'wy', 'tx', 'mg'].includes(platform)) return;
+  if (info.source && info.source !== platform) return;
+
+  const songInfo: Record<string, string | number> = { source: platform };
+  for (const key of ['songmid', 'musicId', 'hash', 'copyrightId', 'albumId', 'albumMid', 'strMediaMid']) {
+    const raw = info[key];
+    const id = typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0 ? String(raw) : stringField(raw);
+    if (/^[A-Za-z0-9_-]{1,128}$/.test(id)) songInfo[key] = id;
+  }
+  for (const key of ['name', 'singer', 'album']) {
+    const text = stringField(info[key]);
+    if (text && text.length <= 256 && !/[\u0000-\u001f\u007f[\]<>]|\/\/|^(?:data|file|javascript):/i.test(text)) {
+      songInfo[key] = text;
+    }
+  }
+  const duration = typeof info.duration === 'number' ? info.duration : Number(stringField(info.duration));
+  if (Number.isFinite(duration) && duration > 0 && duration <= 1200) songInfo.duration = duration;
+  if (platform === 'kg' && (!songInfo.hash || !songInfo.name)) return;
+  if (platform === 'mg' && !songInfo.copyrightId) return;
+  if (platform === 'kw' && !songInfo.songmid && !songInfo.musicId) return;
+  if ((platform === 'tx' || platform === 'wy') && !songInfo.songmid) return;
+  return { platform, songInfo };
+}
+
 /**
  * 音箱队列条目：可能带 source_data（搜索结果直推），也可能只带已解析的播放地址
  * （音箱 → 浏览器 → 音箱 来回切换时，状态接口的 queue 条目不带 source_data）。
  * 后者以前会被 requireSong 以 "song.source_data is required" 拒掉，导致切回音箱报错。
  */
-function requireSpeakerQueueSongs(value: unknown): SpeakerQueueEntry[] {
+function requireSpeakerQueueSongs(value: unknown, prepared = false): SpeakerQueueEntry[] {
   if (!Array.isArray(value)) {
     throw new StarlightError('BAD_REQUEST', 'songs must be an array');
   }
@@ -148,6 +178,7 @@ function requireSpeakerQueueSongs(value: unknown): SpeakerQueueEntry[] {
       cover_url: stringishField(song.cover_url) || stringishField(song.cover),
       playback_url: playbackUrl,
       song_id: hostSongIdOf(song, playbackUrl),
+      ...(prepared ? { lyric_source: preparedLyricSource(song.lyric_source) } : {}),
     };
   });
 }
@@ -184,6 +215,24 @@ export function registerBridgeHandlers(router: Router, bridge: BridgeService): v
   router.post('/api/bridge/play-songlist', async (req) =>
     runApi(() => {
       const body = parseJsonBody<PlayBody & SongsBody>(req);
+      if (body.prepare_audio !== undefined && typeof body.prepare_audio !== 'boolean') {
+        throw new StarlightError('BAD_REQUEST', 'prepare_audio must be a boolean');
+      }
+      if (body.prepare_audio) {
+        const row = Array.isArray(body.songs) && body.songs.length === 1 ? objectField(body.songs[0]) : null;
+        if (!row || row.is_live || row.isLive || row.source_data || (row.type && row.type !== 'remote')
+          || typeof row.url !== 'string' || !/^https?:\/\//i.test(row.url)
+          || typeof row.duration !== 'number' || !Number.isFinite(row.duration)
+          || row.duration < 8 || row.duration > 1200) {
+          throw new StarlightError('BAD_REQUEST', 'prepare_audio requires one resolved remote track and its duration');
+        }
+        return bridge.playSonglistOnSpeaker(
+          requireString(body.account_id, 'account_id'),
+          requireString(body.device_id, 'device_id'),
+          requireSpeakerQueueSongs(body.songs, true),
+          true,
+        );
+      }
       return bridge.playSonglistOnSpeaker(
         requireString(body.account_id, 'account_id'),
         requireString(body.device_id, 'device_id'),

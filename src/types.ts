@@ -293,6 +293,7 @@ export interface PlayerStatus {
     id: number;
     title: string;
     artist: string;
+    album?: string;
     cover_url?: string;
     lyric_url?: string;
     /** 内联 LRC：无宿主歌曲 ID 时的歌词兜底（前端 lyric_url 缺失时使用） */

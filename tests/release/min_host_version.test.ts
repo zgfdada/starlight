@@ -48,4 +48,9 @@ describe('plugin manifest host requirements', () => {
       expect.arrayContaining(['/hello', '/id', '/ah', '/socket']),
     );
   });
+
+  it('only adds the scoped media prefix for speaker range requests', () => {
+    expect(manifest.publicPaths).toContain('/seek-audio/');
+    expect(manifest.publicPaths?.filter(p => !['/hello','/id','/ah','/socket','/seek-audio/'].includes(p))).toEqual([]);
+  });
 });

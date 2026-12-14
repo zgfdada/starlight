@@ -64,6 +64,7 @@ export interface ResolvedSpeakerSong {
   playback_url: string;
   /** 宿主歌曲 ID（能从 /api/v1/songs/{id}/play 解析出来时），用于歌词端点 */
   song_id: number;
+  lyric_source?: PlayerSong['lyric_source'];
 }
 
 export type SpeakerQueueEntry = SearchResultSong | ResolvedSpeakerSong;
@@ -502,9 +503,31 @@ export class BridgeService {
     return { url: fallbackUrl };
   }
 
-  async playSonglistOnSpeaker(accountId: string, deviceId: string, songs: SpeakerQueueEntry[]): Promise<{ urls: string[] }> {
+  async playSonglistOnSpeaker(accountId: string, deviceId: string, songs: SpeakerQueueEntry[], prepareAudio = false): Promise<{ urls: string[]; prepared?: boolean }> {
     if (songs.length === 0) {
       throw new StarlightError('BAD_REQUEST', 'songs must not be empty');
+    }
+
+    if (prepareAudio) {
+      const only = songs[0];
+      if (songs.length !== 1 || !isResolvedSpeakerSong(only) || only.song_id !== 0
+        || !/^https?:\/\//i.test(only.playback_url)) {
+        throw new StarlightError('BAD_REQUEST', 'expected a single remote stream');
+      }
+      if (!this.playlistManagerMap) {
+        throw new StarlightError('INTERNAL_ERROR', 'playlist manager not available');
+      }
+      const song = toPlayerSong(only, only.playback_url, 0);
+      if (only.lyric_source) song.lyric_source = only.lyric_source;
+      const current = this.playlistManagerMap.get(accountId, deviceId);
+      const manager = current ?? await this.playlistManagerMap.getOrCreate(accountId, deviceId, true);
+      if ((!current && manager.getControlEpoch() !== 0)
+        || manager !== this.playlistManagerMap.get(accountId, deviceId)
+        || !await manager.playPreparedRemote(song)) {
+        throw new StarlightError('AUDIO_CONVERT_FAILED', '在线音频准备或投放未确认');
+      }
+      // Do not echo signed provider URLs or the short-lived MP3 handle.
+      return { urls: [], prepared: true };
     }
 
     const playerSongs: PlayerSong[] = [];
@@ -1266,7 +1289,7 @@ type ImportedSongPair = {
  * 拿不到就返回空串——歌词永远不该影响播放。
  */
 export async function resolvePlayerSongLyric(song: PlayerSong): Promise<string> {
-  const source = song.source_data;
+  const source = song.lyric_source ?? song.source_data;
   if (!source?.platform || !source.songInfo) {
     return '';
   }

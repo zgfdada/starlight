@@ -650,8 +650,8 @@ function parseKuwoNewlyric(text: string): MusicLyricResult {
   return lyricResult(decodeHtml(lyric), decodeHtml(tlyric), '', decodeHtml(lxlyric));
 }
 
-async function resolveKwNewLyric(songmid: string): Promise<MusicLyricResult> {
-  const raw = await fetchBytes(`http://newlyric.kuwo.cn/newlyric.lrc?${buildKuwoNewlyricParams(songmid, true)}`);
+async function resolveKwNewLyric(songmid: string, signal?: AbortSignal): Promise<MusicLyricResult> {
+  const raw = await fetchBytes(`http://newlyric.kuwo.cn/newlyric.lrc?${buildKuwoNewlyricParams(songmid, true)}`, { signal });
   const text = await decodeKuwoNewlyric(raw, true);
   if (!text) {
     throw new Error('酷我音乐歌词获取失败');
@@ -680,31 +680,44 @@ function parseKwLegacyLyricBody(songInfo: LxSongInfo, body: any): MusicLyricResu
   );
 }
 
-async function resolveKwLegacyLyric(songInfo: LxSongInfo, songmid: string): Promise<MusicLyricResult> {
-  const encodedSongmid = encodeURIComponent(songmid);
-  const endpoints = [
-    `https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${encodedSongmid}&httpsStatus=1&reqId=starlight&plat=web_www&from=lrc`,
-    `http://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${encodedSongmid}&httpsStatus=1&reqId=starlight&plat=web_www&from=lrc`,
-    `https://kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${encodedSongmid}&httpsStatus=1&reqId=starlight&plat=web_www&from=lrc`,
-    `http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodedSongmid}`,
-    `https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodedSongmid}`,
-    `https://www.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodedSongmid}`,
-    `http://www.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${encodedSongmid}`,
-  ];
-  let lastError: unknown;
-  for (const url of endpoints) {
-    try {
-      return parseKwLegacyLyricBody(songInfo, await fetchJson<any>(url, {
-        headers: {
-          Referer: 'https://www.kuwo.cn/',
-          'User-Agent': 'Mozilla/5.0',
-        },
-      }));
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error('酷我音乐歌词获取失败');
+type LyricAttempt = (signal?: AbortSignal) => Promise<MusicLyricResult>;
+
+/** QuickJS may lack AbortController or ignore its signal. Only the first valid result can settle this stage. */
+function firstKwLyric(primary: LyricAttempt, backup: LyricAttempt, delayMs: number, budgetMs: number): Promise<MusicLyricResult> {
+  return new Promise((resolve, reject) => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    let done = false;
+    let backupStarted = false;
+    let failures = 0;
+    const finish = (result?: MusicLyricResult) => {
+      if (done) return;
+      done = true;
+      clearTimeout(delay);
+      clearTimeout(deadline);
+      if (result) resolve(result);
+      else reject(new Error('酷我音乐歌词获取失败'));
+      controller?.abort();
+    };
+    const run = async (attempt: LyricAttempt) => {
+      try {
+        const result = await attempt(controller?.signal);
+        if (result.lyric.trim()) return finish(result);
+      } catch {
+        // Never propagate provider URLs or response bodies to the caller.
+      }
+      if (done) return;
+      if (++failures === 2) finish();
+      else startBackup();
+    };
+    const startBackup = () => {
+      if (done || backupStarted) return;
+      backupStarted = true;
+      void run(backup);
+    };
+    const delay = setTimeout(startBackup, delayMs);
+    const deadline = setTimeout(() => finish(), budgetMs);
+    void run(primary);
+  });
 }
 
 async function resolveKwLyric(songInfo: LxSongInfo): Promise<MusicLyricResult> {
@@ -712,18 +725,23 @@ async function resolveKwLyric(songInfo: LxSongInfo): Promise<MusicLyricResult> {
   if (!songmid) {
     throw new Error('酷我音乐缺少 songmid');
   }
+  const id = encodeURIComponent(songmid);
+  const mobile = `m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=${id}`;
+  const json = (url: string): LyricAttempt => async signal =>
+    parseKwLegacyLyricBody(songInfo, await fetchJson(url, {
+      signal, redirect: 'error',
+      headers: { Referer: 'https://www.kuwo.cn/', 'User-Agent': 'Mozilla/5.0' },
+    }));
   try {
-    // Prefer the UTF-8 JSON endpoint in plugin runtimes. LX Desktop can decode
-    // newlyric with iconv-lite, but Songloft's QuickJS TextDecoder may not
-    // support the GB18030 payload used by that endpoint.
-    return await resolveKwLegacyLyric(songInfo, songmid);
+    // Keep the UTF-8 HTTPS route first. Skip the redirecting aliases and
+    // start a mobile request only when the primary fails or runs slowly.
+    return await firstKwLyric(
+      json(`https://www.kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=${id}&httpsStatus=1&reqId=starlight&plat=web_www&from=lrc`),
+      json(`http://${mobile}`), 2000, 5200,
+    );
   } catch {
-    // Fall through to LX Desktop's encrypted newlyric protocol.
-  }
-  try {
-    return await resolveKwNewLyric(songmid);
-  } catch {
-    throw new Error('酷我音乐歌词获取失败');
+    // These are only needed if both preferred JSON requests fail.
+    return firstKwLyric(json(`https://${mobile}`), signal => resolveKwNewLyric(songmid, signal), 350, 1700);
   }
 }
 
@@ -1000,7 +1018,7 @@ async function resolveMgLyric(songInfo: LxSongInfo): Promise<MusicLyricResult> {
   return result;
 }
 
-export async function resolveMusicLyric(platform: MusicPlatform, songInfo: LxSongInfo): Promise<MusicLyricResult> {
+async function loadMusicLyric(platform: MusicPlatform, songInfo: LxSongInfo): Promise<MusicLyricResult> {
   switch (platform) {
     case 'tx':
       return resolveTxLyric(songInfo);
@@ -1014,5 +1032,75 @@ export async function resolveMusicLyric(platform: MusicPlatform, songInfo: LxSon
       return resolveMgLyric(songInfo);
     default:
       throw new Error(`Unsupported platform: ${platform}`);
+  }
+}
+
+const LYRIC_TTL_MS = 15 * 60 * 1000;
+const MAX_LYRIC_ENTRIES = 64;
+const MAX_LYRIC_CHARS = 48 * 1024;
+const LYRIC_TIMEOUT_MS = 7200;
+const lyricsById = new Map<string, { expires: number; value: MusicLyricResult }>();
+const lyricFlights = new Map<string, Promise<MusicLyricResult>>();
+
+export function clearLyricCache(): void {
+  lyricsById.clear();
+  lyricFlights.clear();
+}
+
+function requestLyrics(platform: MusicPlatform, info: LxSongInfo): Promise<MusicLyricResult> {
+  const task = loadMusicLyric(platform, info);
+  if (platform === 'kw') return task; // Its two timed stages also cancel outstanding requests when possible.
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('歌词请求超时')), LYRIC_TIMEOUT_MS);
+  });
+  return Promise.race([task, timeout]).finally(() => clearTimeout(timer));
+}
+
+function lyricKey(platform: MusicPlatform, info: LxSongInfo): string {
+  // An arbitrary supplied Migu URL cannot identify or seed a provider-ID entry.
+  if (platform === 'mg' && (info.lrcUrl || info.mrcUrl || info.trcUrl)) return '';
+  let id: unknown;
+  switch (platform) {
+    case 'kw': id = info.songmid || info.musicId; break;
+    case 'kg': id = info.hash; break;
+    case 'mg': id = info.copyrightId; break;
+    case 'tx':
+    case 'wy': id = info.songmid; break;
+    default: return '';
+  }
+  if (!id || id === '0' || (typeof id !== 'string' && (!Number.isSafeInteger(id) || Number(id) <= 0))) return '';
+  return /^[A-Za-z0-9_-]{1,128}$/.test(String(id)) ? `${platform}:${id}` : '';
+}
+
+export async function resolveMusicLyric(platform: MusicPlatform, songInfo: LxSongInfo): Promise<MusicLyricResult> {
+  const key = lyricKey(platform, songInfo);
+  if (!key) return requestLyrics(platform, songInfo);
+  const hit = lyricsById.get(key);
+  if (hit) {
+    lyricsById.delete(key);
+    if (hit.expires > Date.now()) {
+      lyricsById.set(key, hit);
+      return { ...hit.value };
+    }
+  }
+  const pending = lyricFlights.get(key);
+  if (pending) return { ...await pending };
+
+  const load = requestLyrics(platform, songInfo);
+  if (lyricFlights.size < MAX_LYRIC_ENTRIES) lyricFlights.set(key, load);
+  try {
+    const result = await load;
+    if (lyricFlights.get(key) === load && /\[\d{1,2}:\d{1,2}(?:[.:]\d{1,3})?\]/.test(result.lyric)
+      && Object.values(result).reduce((size, part) => size + (part?.length || 0), 0) <= MAX_LYRIC_CHARS) {
+      if (lyricsById.size >= MAX_LYRIC_ENTRIES) {
+        const oldest = lyricsById.keys().next().value;
+        if (oldest !== undefined) lyricsById.delete(oldest);
+      }
+      lyricsById.set(key, { expires: Date.now() + LYRIC_TTL_MS, value: { ...result } });
+    }
+    return { ...result };
+  } finally {
+    if (lyricFlights.get(key) === load) lyricFlights.delete(key);
   }
 }

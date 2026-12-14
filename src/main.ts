@@ -1,5 +1,6 @@
 import { createRouter } from '@songloft/plugin-sdk';
 import { serveSegment, clearSegments } from './player/segment';
+import { clearLyricCache } from './music/platforms/lyrics';
 import type { HTTPRequest, HTTPResponse } from '@songloft/plugin-sdk';
 import { ConfigManager } from './config/manager';
 import { AccountManager } from './account/manager';
@@ -276,6 +277,7 @@ async function onDeinit(): Promise<void> {
   lxSyncService?.dropAllConnections();
   playlistManagerMap?.cleanup();
   clearSegments();
+  clearLyricCache();
   authService?.cleanup();
   await runtimeManager?.close();
   await downloadRuntimeManager?.close();

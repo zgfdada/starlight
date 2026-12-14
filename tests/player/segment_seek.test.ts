@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRouter, type HTTPRequest } from '@songloft/plugin-sdk';
 import { registerDeviceHandlers } from '../../src/handlers/device';
+import { registerBridgeHandlers } from '../../src/handlers/bridge';
+import { BridgeService, resolvePlayerSongLyric } from '../../src/bridge/service';
 import { registerPlaylistHandlers, getDeviceStatusCache } from '../../src/handlers/playlist';
 import type { PlaylistManagerMap } from '../../src/player/manager';
 import type { ConfigManager } from '../../src/config/manager';
@@ -21,8 +23,20 @@ const song: PlayerSong = {
 };
 const tracks = [song, { ...song, id: 22, title: '第二首', url: '/api/v1/songs/22/play' }];
 const clip = () => ({ url: 'http://songloft.test/clip.mp3', release: vi.fn() });
+const online = {
+  title: '晚霞', artist: '星星', album: '月夜', duration: 180,
+  url: 'https://audio.example.org/song.flac?sig=example', cover_url: 'https://img.example.org/cover.jpg',
+};
+const bridgePath = '/api/bridge/play-songlist';
+const preparedRequest = { prepare_audio: true, songs: [online] };
+const lyricRequest = (platform: string, songInfo: Record<string, unknown>) => ({
+  prepare_audio: true, songs: [{ ...online, lyric_source: { platform, songInfo } }],
+});
+const pausedAtZero = { data: { info: JSON.stringify({
+  status: 2, volume: 25, play_song_detail: { duration: 180000, position: 0 },
+}) } };
 
-function fixture() {
+function fixture(songLyricResolver?: (track: PlayerSong) => Promise<string>) {
   const speaker = {
     getPlayerStatus: vi.fn(async () => ({ data: { info: JSON.stringify({
       status: 1, volume: 25, play_song_detail: { duration: 123000, position: 5000 },
@@ -40,11 +54,12 @@ function fixture() {
     updateDevice: vi.fn(async () => undefined),
   };
   const manager = new PlaylistManager('acc', 'dev', speaker as unknown as MinaService,
-    config as unknown as ConfigManager);
+    config as unknown as ConfigManager, { songLyricResolver });
   const router = createRouter();
   const map = { getOrCreate: async () => manager, get: () => manager } as unknown as PlaylistManagerMap;
   registerDeviceHandlers(router, speaker as unknown as MinaService, {} as never, map);
   registerPlaylistHandlers(router, map, speaker as unknown as MinaService);
+  registerBridgeHandlers(router, new BridgeService({} as never, {} as never, speaker as unknown as MinaService, map));
   const call = async (path: string, args: Record<string, unknown> = {}) => {
     const read = path.endsWith('/status');
     const result = await router.handle({
@@ -65,8 +80,328 @@ describe('managed segment seeking', () => {
     Object.assign(songloft.playlists, { getById: async () => ({}), getSongs: async () => tracks });
   });
   afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('prepares an opt-in remote track at zero and plays the MP3 exactly once with its original metadata', async () => {
+    const { call, manager, speaker } = fixture();
+    const first = clip();
+    prepare.mockResolvedValueOnce(first);
+    const result = await call(bridgePath, preparedRequest);
+    expect(result).toMatchObject({ success: true, data: { prepared: true, urls: [] } });
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ ...online, id: 0, type: 'remote' }), 0);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    expect(speaker.playURL).toHaveBeenCalledWith('acc', 'dev', first.url,
+      { title: online.title, artist: online.artist }, expect.any(Function));
+    expect((await call('/player/status')).data).toMatchObject({
+      position: 0, duration: 180, can_seek: true, seek_strategy: 'remote_segment', play_mode: 'order',
+      current_song: { title: online.title, artist: online.artist, cover_url: online.cover_url },
+      queue: [expect.objectContaining({ url: online.url })],
+    });
+    expect(manager.hasActiveSegment()).toBe(true);
+    expect(manager.absolutePosition(17)).toBe(17);
+    expect(await manager.seekToPosition(108)).toBe(true);
+    expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ url: online.url }), 108);
+    expect(first.release).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(74_000);
+    expect(manager.getStatus().state).toBe('stopped');
+    expect(speaker.playURL).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['/mina/resume', '/player/toggle'])('honours a zero-second physical pause until %s', async resume => {
+    const { call, manager, speaker } = fixture();
+    await call(bridgePath, preparedRequest);
+    await vi.advanceTimersByTimeAsync(4100);
+    speaker.getPlayerStatus.mockResolvedValue(pausedAtZero);
+    if (resume === '/player/toggle') await call('/mina/status');
+    for (let poll = 0; poll < 2; poll++) {
+      expect((await call('/player/status')).data).toMatchObject({
+        state: 'paused', can_seek: true, position: 0, duration: 180,
+      });
+    }
+    expect(manager.isPlaying()).toBe(false);
+    expect(manager.isVoiceSuspended()).toBe(false);
+    expect((await call('/player/seek', { position: 57 })).success).toBe(true);
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect((await call('/player/status')).data).toMatchObject({ state: 'paused', position: 57, can_seek: true });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    expect(speaker.pausePlayVerified).not.toHaveBeenCalled();
+    expect((await call(resume)).success).toBe(true);
+    expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ url: online.url }), 57);
+    expect(speaker.playURL).toHaveBeenCalledTimes(2);
+    expect(manager.absolutePosition(3)).toBe(60);
+    expect(speaker.resumePlay).not.toHaveBeenCalled();
+  });
+
+  it('checks a physical pause observed only through the shared mina cache before seeking', async () => {
+    const { call, speaker, manager } = fixture();
+    await manager.play(17);
+    await vi.advanceTimersByTimeAsync(4500);
+    speaker.getPlayerStatus.mockResolvedValue(pausedAtZero);
+    expect((await call('/mina/status')).data.state).toBe('paused');
+    expect((await call('/player/seek', { position: 0 })).success).toBe(true);
+    expect(manager.hasPendingSeek()).toBe(true);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not turn a voice interruption into a seekable physical pause', async () => {
+    const { call, manager, speaker } = fixture();
+    await call(bridgePath, preparedRequest);
+    manager.suspendForVoiceInteraction();
+    await vi.advanceTimersByTimeAsync(4100);
+    speaker.getPlayerStatus.mockResolvedValue(pausedAtZero);
+    expect((await call('/player/status')).data).toMatchObject({ state: 'paused', can_seek: false });
+    expect((await call('/player/seek', { position: 18 })).success).toBe(false);
+    expect(manager.hasPendingSeek()).toBe(false);
+    expect(manager.isPlaying()).toBe(true);
+    expect(manager.isVoiceSuspended()).toBe(true);
+    expect(await manager.resumePlayback()).toBe(true);
+    expect(manager.isVoiceSuspended()).toBe(false);
+    expect(speaker.resumePlay).toHaveBeenCalledTimes(1);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+  });
+
+  it('regenerates an expired paused clip at the frozen absolute position without resuming the old URL', async () => {
+    const { call, manager, speaker } = fixture();
+    await manager.play(17);
+    const original = { ...clip(), expiresAt: Date.now() + 12000 };
+    prepare.mockResolvedValueOnce(original);
+    await manager.seekToPosition(34);
+    await vi.advanceTimersByTimeAsync(7000);
+    await manager.pause();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect((await call('/mina/resume')).success).toBe(true);
+    expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ id: 21 }), 41);
+    expect(speaker.resumePlay).not.toHaveBeenCalled();
+    expect(original.release).toHaveBeenCalledTimes(1);
+    expect(manager.getStatus()).toMatchObject({ position: 41, playlist_id: 17 });
+  });
+
+  it('drops an unaccepted resume when a newer paused selection arrives', async () => {
+    const { call, speaker, manager } = fixture();
+    await call(bridgePath, preparedRequest);
+    await manager.pause();
+    await manager.seekToPosition(33);
+    let finish!: (value: ReturnType<typeof clip>) => void;
+    prepare.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const resume = call('/mina/resume');
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await call('/player/seek', { position: 28 })).success).toBe(true);
+    const stale = clip();
+    finish(stale);
+    expect((await resume).success).toBe(false);
+    expect(stale.release).toHaveBeenCalledTimes(1);
+    expect(manager.getStatus()).toMatchObject({ state: 'paused', position: 28 });
+    expect(speaker.resumePlay).not.toHaveBeenCalled();
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores timer tracking when a device pause is followed by physical playback', async () => {
+    const { call, speaker, manager } = fixture();
+    await manager.play(17);
+    await manager.seekToPosition(72);
+    await vi.advanceTimersByTimeAsync(4500);
+    speaker.getPlayerStatus.mockResolvedValueOnce(pausedAtZero);
+    expect((await call('/player/status')).data).toMatchObject({ state: 'paused', position: 72 });
+    await vi.advanceTimersByTimeAsync(4500);
+    expect((await call('/player/status')).data).toMatchObject({ state: 'playing', position: 77 });
+    expect(manager.getStatus()).toMatchObject({ state: 'playing', position: 77 });
+    expect(speaker.resumePlay).not.toHaveBeenCalled();
+    expect(speaker.playURL).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(46_000);
+    expect(manager.getStatus()).toMatchObject({ current_index: 1, playlist_id: 17 });
+  });
+
+  it('retains the selection if preparation returns an expired clip', async () => {
+    const { call, speaker, manager } = fixture();
+    await manager.play(17);
+    await manager.pause();
+    await manager.seekToPosition(62);
+    const stale = { ...clip(), expiresAt: Date.now() };
+    prepare.mockResolvedValueOnce(stale);
+    expect((await call('/player/toggle')).success).toBe(false);
+    expect(stale.release).toHaveBeenCalledTimes(1);
+    expect(manager.getStatus()).toMatchObject({ state: 'paused', position: 62 });
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    expect(speaker.resumePlay).not.toHaveBeenCalled();
+  });
+
+  it('does not replay the playlist after a pending toggle is superseded by stop', async () => {
+    const { call, speaker, manager } = fixture();
+    await manager.play(17);
+    await manager.pause();
+    let finish!: (ok: boolean) => void;
+    speaker.resumePlay.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = call('/player/toggle');
+    await vi.advanceTimersByTimeAsync(1);
+    await manager.stop();
+    finish(false);
+    expect((await pending).success).toBe(false);
+    expect(manager.getStatus()).toMatchObject({ state: 'stopped' });
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+  });
+
+  it('loads the accepted track’s Kuwo LRC in the background without resolving audio again', async () => {
+    const fetchLyric = vi.fn(async (_url: string) => new Response(JSON.stringify({
+      data: { lrclist: [{ time: '1.50', lineLyric: '模拟歌词' }] },
+    })));
+    vi.stubGlobal('fetch', fetchLyric);
+    const { call, speaker } = fixture(resolvePlayerSongLyric);
+    const result = await call(bridgePath, lyricRequest('kw', {
+      songmid: 12345, name: online.title, singer: online.artist, album: online.album,
+    }));
+    expect(result).toMatchObject({ success: true, data: { prepared: true, urls: [] } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchLyric).toHaveBeenCalledTimes(1);
+    expect(fetchLyric.mock.calls[0][0]).toContain('kuwo.cn/openapi/v1/www/lyric/getlyric?musicId=12345&');
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    expect(speaker.playURL.mock.calls[0][2]).toBe(clip().url);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ url: online.url }), 0);
+    const status = (await call('/player/status')).data;
+    expect(status.current_song).toMatchObject({
+      album: online.album, cover_url: online.cover_url, lyric_text: expect.stringContaining('[00:01.500]模拟歌词'),
+    });
+    expect(status.queue[0]).not.toHaveProperty('lyric_text');
+    expect(JSON.stringify(status)).not.toMatch(/lyric_source|source_data|songmid|12345/);
+  });
+
+  it('never waits for lyrics or repeats their lookup on pause, seek and resume', async () => {
+    let finish!: (text: string) => void;
+    const resolve = vi.fn(() => new Promise<string>(done => { finish = done; }));
+    const { call, speaker, manager } = fixture(resolve);
+    expect((await call(bridgePath, lyricRequest('kw', { musicId: '12345' }))).success).toBe(true);
+    expect(manager.getStatus().current_song).not.toHaveProperty('lyric_text');
+    await manager.pause();
+    await manager.seekToPosition(72);
+    expect(await manager.resumePlayback()).toBe(true);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    finish('[00:01.000]模拟歌词');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(manager.getStatus()).toMatchObject({
+      position: 72, state: 'playing', current_song: { lyric_text: '[00:01.000]模拟歌词' },
+    });
+    expect(speaker.playURL).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a stale lyric result after another rendition with the same title replaces it', async () => {
+    let finish!: (text: string) => void;
+    const resolve = vi.fn(async () => '[00:01.000]新版')
+      .mockImplementationOnce(() => new Promise<string>(done => { finish = done; }));
+    const { call, manager } = fixture(resolve);
+    await call(bridgePath, lyricRequest('wy', { songmid: '111' }));
+    const previous = manager.getCurrentSong();
+    await call(bridgePath, lyricRequest('wy', { songmid: '222' }));
+    finish('[00:01.000]旧版');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(previous).not.toHaveProperty('lyric_text');
+    expect(manager.getStatus().current_song?.lyric_text).toBe('[00:01.000]新版');
+  });
+
+  it.each([
+    ['mg', { copyrightId: 'AB1234' }], ['kg', { hash: 'AA123', name: online.title, duration: 180 }],
+    ['tx', { songmid: 'a125' }], ['wy', { songmid: '1234' }], ['kw', { musicId: '3721' }],
+  ] as const)('forwards only safe scalar identifiers for %s lyrics', async (platform, ids) => {
+    const resolve = vi.fn(async (_track: PlayerSong) => '');
+    const { call } = fixture(resolve);
+    const result = await call(bridgePath, lyricRequest(platform, {
+      ...ids, source: platform, lrcUrl: 'https://ignored.example.org/song.lrc',
+      mrcUrl: 'https://ignored.example.org/song.mrc', trcUrl: 'https://ignored.example.org/song.trc',
+      token: 'ignored', types: [{ type: 'flac' }], albumId: { key: 'ignored' },
+      ['__proto__']: { bad: true }, strMediaMid: 'ignored&override=1', artist: 'ignored',
+    }));
+    expect(result.success).toBe(true);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    const track = resolve.mock.calls[0][0];
+    expect(track).not.toHaveProperty('source_data');
+    expect(track.lyric_source).toMatchObject({ platform, songInfo: ids });
+    expect(JSON.stringify(track.lyric_source)).not.toMatch(/ignored|types|bad|Url|token/);
+  });
+
+  it('does not use missing, malformed or link-based identity hints, or start a lookup after failed casting', async () => {
+    const resolve = vi.fn(async () => '');
+    const { call, speaker } = fixture(resolve);
+    for (const request of [
+      preparedRequest, lyricRequest('other', { songmid: '1' }),
+      lyricRequest('kw', { songmid: '123&custom=1' }), lyricRequest('kw', { songmid: ['123'] }),
+      lyricRequest('mg', { lrcUrl: 'https://ignored.example.org/song.lrc' }),
+      lyricRequest('kg', { name: 'https://ignored.example.org', hash: 'abc' }),
+    ]) expect((await call(bridgePath, request)).success).toBe(true);
+    speaker.playURL.mockResolvedValueOnce(false);
+    expect((await call(bridgePath, lyricRequest('kw', { songmid: '123' }))).success).toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('isolates even a synchronous lyric error, without logging any provider details', async () => {
+    const log = vi.spyOn(songloft.log, 'info');
+    const { call, speaker } = fixture(() => { throw new Error('private-provider-detail'); });
+    expect((await call(bridgePath, lyricRequest('kw', { songmid: '123' }))).success).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-provider-detail');
+  });
+
+  it('leaves normal unprepared bridge requests unchanged', async () => {
+    const { call, speaker } = fixture();
+    const result = await call(bridgePath, { songs: [online] });
+    expect(result.data.urls).toEqual([online.url]);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(speaker.playURL.mock.calls[0][2]).toBe(online.url);
+  });
+
+  it('rejects invalid opt-in requests before resolving or dispatching anything', async () => {
+    const { call, speaker } = fixture();
+    for (const bad of [
+      { ...preparedRequest, prepare_audio: 'true' },
+      { ...preparedRequest, songs: [online, online] },
+      ...[{ url: '/api/v1/songs/21/play' }, { duration: 0 }, { duration: 1201 }, { id: 5 },
+        { is_live: true }, { url: 'https://audio.example.org/playlist.m3u8' }, { source_data: {} }].map(
+        entry => ({ ...preparedRequest, songs: [{ ...online, ...entry }] })),
+    ]) expect((await call(bridgePath, bad)).success).toBe(false);
+    expect(speaker.playURL).not.toHaveBeenCalled();
+    expect(prepare).not.toHaveBeenCalled();
+  });
+
+  it('does not replace the previous queue or retry a raw URL after prepare or dispatch failure', async () => {
+    const { call, speaker, manager } = fixture();
+    await manager.play(17, 0, 'loop');
+    const old = manager.getStatus();
+    prepare.mockRejectedValueOnce(new Error('no audio'));
+    expect((await call(bridgePath, preparedRequest)).success).toBe(false);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    const rejected = clip();
+    prepare.mockResolvedValueOnce(rejected);
+    speaker.playURL.mockResolvedValueOnce(false);
+    const result = await call(bridgePath, preparedRequest);
+    expect(result).toMatchObject({ success: false, error: { retryable: false } });
+    expect(rejected.release).toHaveBeenCalledTimes(1);
+    expect(speaker.playURL).toHaveBeenCalledTimes(2);
+    expect(speaker.playURL.mock.calls[1][2]).toBe(rejected.url);
+    expect(manager.getStatus()).toEqual(old);
+    await vi.advanceTimersByTimeAsync(122_000);
+    expect(manager.getStatus()).toMatchObject({ playlist_id: 17, current_index: 1 });
+  });
+
+  it('releases a prepared replacement when a later command overtakes it', async () => {
+    const { call, manager, speaker } = fixture();
+    await manager.play(17);
+    let finish!: (value: ReturnType<typeof clip>) => void;
+    prepare.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const pending = call(bridgePath, preparedRequest);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(manager.getPosition()).toBe(5);
+    await manager.pause();
+    const stale = clip();
+    finish(stale);
+    expect((await pending).success).toBe(false);
+    expect(stale.release).toHaveBeenCalledTimes(1);
+    expect(manager.getStatus()).toMatchObject({ state: 'paused', playlist_id: 17 });
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the playlist and the transition offset while replacing only the stream', async () => {

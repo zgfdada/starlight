@@ -32,13 +32,15 @@ export function serveSegment(req: HTTPRequest): HTTPResponse | null {
 
 async function helper(input: object): Promise<string> {
   const result = await songloft.command.exec('seek-audio', [], {
-    timeout: 14000, stdin: JSON.stringify(input),
+    timeout: 20000, stdin: JSON.stringify(input),
   });
   if (result.exitCode !== 0) throw new Error('Audio segment unavailable');
   return result.stdout;
 }
 
-export async function prepareSegment(song: PlayerSong, seconds: number) {
+export async function prepareSegment(song: PlayerSong, seconds: number): Promise<{
+  url: string; release: () => void; expiresAt?: number;
+}> {
   const host = getHostBaseUrl().replace(/\/+$/, '');
   if (busy || !canSegment(song) || !Number.isFinite(seconds) || seconds < 0
       || seconds > song.duration - 1 || !/^https?:\/\/[a-z0-9.-]+(?::\d+)?$/i.test(host)
@@ -64,9 +66,11 @@ export async function prepareSegment(song: PlayerSong, seconds: number) {
       clearTimeout(expire);
       void helper({release: key}).catch(() => songloft.log.warn('Audio segment cleanup deferred'));
     };
-    const expire = setTimeout(release, (song.duration - seconds + 600) * 1000);
+    const lifetime = (song.duration - seconds + 600) * 1000;
+    const expiresAt = Date.now() + lifetime;
+    const expire = setTimeout(release, lifetime);
     handles.set(key, release);
-    return { url: host + '/api/v1/jsplugin/starlight/seek-audio/' + key + '.mp3', release };
+    return { url: host + '/api/v1/jsplugin/starlight/seek-audio/' + key + '.mp3', release, expiresAt };
   } finally {
     busy = false;
   }

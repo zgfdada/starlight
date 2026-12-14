@@ -208,6 +208,7 @@ export function registerPlaylistHandlers(
       }
 
       const manager = await playlistManagerMap.getOrCreate(account_id, device_id);
+      manager.observeCachedPlayback?.();
       const status = manager.getStatus();
       const hasPlaylist = manager.hasPlaylist();
       const deviceState = hasPlaylist
@@ -244,7 +245,12 @@ export function registerPlaylistHandlers(
       // 检查是否处于 paused 状态，如果是则恢复
       if (status.state === 'paused') {
         const pending = manager.hasPendingSeek?.() || manager.hasActiveSegment?.();
-        const ok = await manager.resumePlayback();
+        const resume = manager.resumePlayback();
+        const resumeEpoch = manager.getControlEpoch?.();
+        const ok = await resume;
+        if (resumeEpoch !== manager.getControlEpoch?.()) {
+          return jsonResponse({ success: false, error: 'resume superseded by a newer control' });
+        }
         if (ok) {
           updateDeviceStatusCache(account_id, device_id, { state: 'playing', position: manager.getStatus().position });
           return jsonResponse({
@@ -457,18 +463,16 @@ export function registerPlaylistHandlers(
         // 设备状态与本地 PlaylistManager 不一致时同步（防止外部操作如"小爱同学停止"后本地定时器仍在跑）
         if (cached.state !== localStatus.state) {
           if (localStatus.state === 'playing' && cached.state === 'paused') {
-            manager.suspendForVoiceInteraction();
+            manager.observeDevicePause(cached.position);
           } else if (localStatus.state === 'playing' && cached.state === 'stopped') {
             if (manager.isVoiceSuspendStale()) {
               manager.prepareForNewPlayback();
             } else {
-              manager.suspendForVoiceInteraction();
+              manager.suspendForVoiceInteraction(true);
             }
           } else if (localStatus.state === 'paused' && cached.state === 'playing') {
             // 本地显示暂停但设备在播放，同步设备状态
-            if (manager.canCalibrateAutoNextTimer(cached.position)) {
-              manager.resetAutoNextTimer(cached.position);
-            }
+            manager.observeDevicePlaying(position);
           }
         }
 
@@ -482,8 +486,9 @@ export function registerPlaylistHandlers(
         // 本地已 stop 时，不让设备残留的播放状态覆盖，避免前端进度条跳动。
         // 与下方缓存未命中分支用同一个判据：仅当停止确实成功才压制，否则
         // 4 秒缓存窗口内仍会谎报 stopped（两条分支必须同时改，只改一条等于没改）。
+        localStatus = manager.getStatus();
         const cachedStopAuthoritative = manager.isStopAuthoritative();
-        const stoppedForPause = cached.state === 'stopped' && manager.isPausedByStop?.();
+        const stoppedForPause = cached.state === 'stopped' && (manager.isPausedByStop?.() || manager.hasPendingSeek?.());
         const reportState = cachedStopAuthoritative ? 'stopped' : stoppedForPause ? 'paused' : cached.state;
         const reportPosition = cachedStopAuthoritative ? 0 : stoppedForPause ? localStatus.position : position;
 
@@ -548,18 +553,16 @@ export function registerPlaylistHandlers(
       // 设备状态与本地不一致时同步（同缓存命中路径逻辑）
       if (realState !== localStatus.state) {
         if (localStatus.state === 'playing' && realState === 'paused') {
-          manager.suspendForVoiceInteraction();
+          manager.observeDevicePause(realPosition);
         } else if (localStatus.state === 'playing' && realState === 'stopped') {
           if (manager.isVoiceSuspendStale()) {
             manager.prepareForNewPlayback();
           } else {
-            manager.suspendForVoiceInteraction();
+            manager.suspendForVoiceInteraction(true);
           }
         } else if (localStatus.state === 'paused' && realState === 'playing') {
           // 本地显示暂停但设备在播放，同步设备状态
-          if (manager.canCalibrateAutoNextTimer(realPosition)) {
-            manager.resetAutoNextTimer(realPosition);
-          }
+          manager.observeDevicePlaying(realPosition);
         }
       }
 
@@ -573,8 +576,9 @@ export function registerPlaylistHandlers(
       // 本地已 stop 时，不让设备残留的播放状态覆盖。
       // 但仅限「停止确实成功」：设备拒绝 stop 时本地也是 stopped，若照样压制，
       // 探针明明回报 playing 也会被盖掉，接口会永久谎报 stopped。
+      localStatus = manager.getStatus();
       const stopAuthoritative = manager.isStopAuthoritative();
-      const stoppedForPause = realState === 'stopped' && manager.isPausedByStop?.();
+      const stoppedForPause = realState === 'stopped' && (manager.isPausedByStop?.() || manager.hasPendingSeek?.());
       const reportState = stopAuthoritative ? 'stopped' : stoppedForPause ? 'paused' : realState;
       const reportPosition = stopAuthoritative ? 0 : stoppedForPause ? localStatus.position : realPosition;
 

@@ -29,7 +29,7 @@ describe('isolated seek transport', () => {
   it('only serves an issued handle and revokes it on release',async()=>{
     expect(serve(key)?.statusCode).toBe(404);
     const clip=await prepareSegment(original,100);
-    expect(exec).toHaveBeenCalledWith('seek-audio',[],{timeout:14000,
+    expect(exec).toHaveBeenCalledWith('seek-audio',[],{timeout:20000,
       stdin:JSON.stringify({source:'music/file.flac',offset:100,duration:266})});
     expect(serve(key)?.serveFile?.filePath).toBe('seek-cache/'+key+'.mp3');
     expect(serve(key,'HEAD')?.statusCode).toBe(200);
@@ -41,6 +41,7 @@ describe('isolated seek transport', () => {
   });
   it('does not expose provider URLs and expires even without stop',async()=>{
     const clip=await prepareSegment(online,101);
+    expect(clip.expiresAt).toBe(Date.now()+765000);
     expect(getById).not.toHaveBeenCalled();
     expect(clip.url).toBe('https://player.example.org/api/v1/jsplugin/starlight/seek-audio/'+key+'.mp3');
     vi.advanceTimersByTime(766000);

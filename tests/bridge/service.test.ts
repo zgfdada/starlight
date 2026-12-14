@@ -2,6 +2,7 @@ import { createRouter } from '@songloft/plugin-sdk';
 import type { HTTPRequest, HTTPResponse } from '@songloft/plugin-sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BridgeService, resolvePlayerSongLyric } from '../../src/bridge/service';
+import { clearLyricCache } from '../../src/music/platforms/lyrics';
 import { registerBridgeHandlers } from '../../src/handlers/bridge';
 import { OnlineSearcher } from '../../src/voicecmd/online_searcher';
 import { setHostBaseUrl } from '../../src/utils/http';
@@ -141,6 +142,7 @@ function createProvider(id: MusicPlatformProvider['id'], list: SearchResultSong[
 
 describe('BridgeService', () => {
   beforeEach(() => {
+    clearLyricCache();
     vi.clearAllMocks();
   });
 

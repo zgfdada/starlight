@@ -8,7 +8,7 @@ import { ConfigManager } from '../config/manager';
 import { MinaService } from '../service/service';
 import { URLBuilder } from './url_builder';
 import { canSegment, prepareSegment } from './segment';
-import { updateDeviceStatusCache } from './status_cache';
+import { DEVICE_STATUS_TTL, getDeviceStatusCache, updateDeviceStatusCache } from './status_cache';
 import { getHostBaseUrl, setHostBaseUrl, callHostAPI } from '../utils/http';
 import { fetchWithTimeout } from '../utils/fetch_timeout';
 import type { PlayState, PlayMode, PlayerStatus } from '../types';
@@ -45,6 +45,8 @@ export interface PlayerSong {
   lyric_url: string;  // 歌词URL（后端统一端点）
   /** 内联 LRC 歌词：没有宿主歌曲 ID（外部音源直推）时的兜底，播放后异步补齐 */
   lyric_text?: string;
+  /** 仅供已解析的在线音频取词，不参与播放地址解析，也不进入状态响应。 */
+  lyric_source?: { platform: string; songInfo: Record<string, string | number> };
   /**
    * 音源信息，仅用于按需解析歌词。
    * 不会出现在 getStatus() 的 queue 投影里（那里是显式字段列表），
@@ -96,6 +98,7 @@ function projectCurrentSong(song: PlayerSong | null): PlayerStatus['current_song
     id: song.id,
     title: song.title,
     artist: song.artist,
+    album: song.album,
     cover_url: song.cover_url,
     lyric_url: song.lyric_url,
     // 内联歌词只随当前歌曲下发，避免整条队列重复携带大段 LRC 文本
@@ -298,6 +301,8 @@ export class PlaylistManager {
   private pausedElapsedSec: number = 0;
   private randomPlayed: Set<number> = new Set(); // 随机模式已播放索引
   private voiceSuspendedAt: number = 0; // suspendForVoiceInteraction 首次调用时间戳
+  private suspendedByStopProbe = false;
+  private pausedByProbe = false;
   private autoAdvance = true;
   private onAdvanceHook?: () => boolean;
   /** 正在解析歌词的歌曲，避免来回切歌时重复发起 */
@@ -318,7 +323,7 @@ export class PlaylistManager {
   private controlOperationEpoch = 0;
   // Only a song that actually reached the speaker owns the seek cursor.
   private activeSong: PlayerSong | null = null;
-  private segment: { offset: number; release: () => void } | null = null;
+  private segment: { offset: number; release: () => void; expiresAt?: number } | null = null;
   private pendingSeek: number | null = null;
   private _lastLoadNotFound: boolean = false; // 上次 loadPlaylistSongs 失败是否因歌单不存在(ID 过期)
 
@@ -520,6 +525,7 @@ export class PlaylistManager {
    */
   async pause(): Promise<boolean> {
     const controlEpoch = ++this.controlOperationEpoch;
+    this.pausedByProbe = false;
     // 空闲/已停止的管理器不能被翻成 paused，否则 /player/toggle 会误以为有队列
     // 可恢复；但物理音箱仍可能正在播放插件外内容，所以仍要发送设备暂停命令。
     if (this.state !== 'playing' && this.state !== 'paused') {
@@ -791,8 +797,13 @@ export class PlaylistManager {
       return false;
     }
 
+    this.observeCachedPlayback();
     if (this.pendingSeek !== null) {
       return this.playSegment(this.pendingSeek);
+    }
+    if (this.state === 'paused' && this.activeSong && this.segment?.expiresAt !== undefined
+      && this.segment.expiresAt <= Date.now()) {
+      return this.playSegment(Math.min(this.getPosition(), this.activeSong.duration - 1));
     }
 
     if (this.hardStopped) {
@@ -823,7 +834,8 @@ export class PlaylistManager {
     }
 
     this.state = 'playing';
-
+    this.pausedByProbe = false;
+    this.clearVoiceSuspend();
     this.publishPlayback();
     if (this.autoAdvance && song && song.duration > 0 && this.playStartTimeMs > 0) {
       const elapsedSec = (Date.now() - this.playStartTimeMs) / 1000;
@@ -848,6 +860,7 @@ export class PlaylistManager {
    * 等新操作刚刚生效，旧请求不能再把音箱重新拉回播放状态。
    */
   async resumePlaybackWithFallback(): Promise<boolean> {
+    this.observeCachedPlayback();
     // Never replay the full track if a requested jump is rejected.
     if (this.hasPendingSeek() || this.segment) return this.resumePlayback();
     const initialEpoch = this.controlOperationEpoch;
@@ -916,7 +929,11 @@ export class PlaylistManager {
    * 用于语音交互打断时，防止定时器在 AI 响应期间触发 onSongFinished，
    * 同时保持状态为 playing 以便后续 resumePlayback() 恢复。
    */
-  suspendForVoiceInteraction(): void {
+  suspendForVoiceInteraction(fromStopProbe = false): void {
+    // A repeated status read must not cancel an in-flight recovery or convert
+    // an explicit voice interruption into an inferred device interruption.
+    if (fromStopProbe && this.isVoiceSuspended()) return;
+    this.suspendedByStopProbe = fromStopProbe;
     this.controlOperationEpoch += 1;
     this.stopCheckTimer();
     if (this.voiceSuspendedAt === 0) {
@@ -934,6 +951,43 @@ export class PlaylistManager {
 
   private clearVoiceSuspend(): void {
     this.voiceSuspendedAt = 0;
+    this.suspendedByStopProbe = false;
+  }
+
+  /** A device pause is not a voice command. Freeze even a valid zero cursor. */
+  observeDevicePause(position: number): void {
+    if (this.state !== 'playing' || this.pauseVerificationsInFlight || !this.activeSong
+      || this.activeSong !== this.getCurrentSong()
+      || (this.isVoiceSuspended() && !this.suspendedByStopProbe)) return;
+    ++this.controlOperationEpoch;
+    this.stopCheckTimer();
+    this.clearVoiceSuspend();
+    this.pausedElapsedSec = Number.isFinite(position) && position >= 0 ? position : this.getPosition();
+    this.state = 'paused';
+    this.pausedByProbe = true;
+    this.playStartTimeMs = 0;
+  }
+
+  /** Do not undo an explicit pause, pending seek or verified stop on a stale playing poll. */
+  observeDevicePlaying(position: number): void {
+    if (!this.pausedByProbe || this.state !== 'paused' || this.hasPendingSeek()
+      || this.pauseVerificationsInFlight || this.hardStopped || this.isVoiceSuspended()
+      || !this.activeSong || this.activeSong !== this.getCurrentSong()
+      || !Number.isFinite(position) || position < 0) return;
+    ++this.controlOperationEpoch;
+    this.pausedByProbe = false;
+    this.pausedElapsedSec = 0;
+    this.state = 'playing';
+    this.playStartTimeMs = Date.now() - position * 1000;
+    this.resetAutoNextTimer(position);
+  }
+
+  /** /mina/status can update the shared cache before /player/status is polled. */
+  observeCachedPlayback(): void {
+    const cached = getDeviceStatusCache(this.accountId, this.deviceId);
+    if (!cached || Date.now() - cached.timestamp >= DEVICE_STATUS_TTL) return;
+    if (cached.state === 'paused') this.observeDevicePause(cached.position);
+    if (cached.state === 'playing') this.observeDevicePlaying(cached.position);
   }
 
   /**
@@ -1065,6 +1119,7 @@ export class PlaylistManager {
   }
 
   private clearSeek(): void {
+    this.pausedByProbe = false;
     const previous = this.segment;
     this.segment = null;
     this.pendingSeek = null;
@@ -1073,6 +1128,7 @@ export class PlaylistManager {
   }
 
   async seekToPosition(targetSeconds: number): Promise<boolean> {
+    this.observeCachedPlayback();
     if (!this.canSeek() || !this.activeSong || !Number.isFinite(targetSeconds)
       || targetSeconds < 0 || targetSeconds > this.activeSong.duration - 1) return false;
     if (this.state === 'paused') {
@@ -1084,13 +1140,28 @@ export class PlaylistManager {
     return this.playSegment(targetSeconds);
   }
 
-  private async playSegment(seconds: number): Promise<boolean> {
-    const song = this.activeSong;
-    if (!song || !this.canSeek() || seconds > song.duration - 1) return false;
+  /** Keep the existing queue untouched until the speaker accepts the new stream. */
+  async playPreparedRemote(song: PlayerSong): Promise<boolean> {
+    if (song.type !== 'remote' || song.id !== 0 || !canSegment(song) || this.pauseVerificationsInFlight) return false;
+    return this.playSegment(0, song);
+  }
+
+  private async playSegment(seconds: number, replacement?: PlayerSong): Promise<boolean> {
+    const song = replacement ?? this.activeSong;
+    if (!song || (!replacement && !this.canSeek()) || seconds > song.duration - 1) return false;
     const epoch = ++this.controlOperationEpoch;
-    const isCurrent = () => epoch === this.controlOperationEpoch && this.getCurrentSong() === song;
+    const startingSong = this.getCurrentSong();
+    const isCurrent = () => epoch === this.controlOperationEpoch && this.getCurrentSong() === startingSong
+      && (prepared?.expiresAt === undefined || prepared.expiresAt > Date.now());
+    let transition = this.currentTransitionOffsetSec;
     let prepared: Awaited<ReturnType<typeof prepareSegment>> | undefined;
     try {
+      if (replacement) {
+        const config = await this.configManager.getConfig();
+        if (!isCurrent()) return false;
+        if (config.server_host) setHostBaseUrl(config.server_host);
+        transition = normalizeTransitionOffset(config.song_transition_offset);
+      }
       // Old playback and its end timer remain live throughout preparation.
       prepared = await prepareSegment(song, seconds);
       if (!isCurrent() || !prepared.url || isLoopbackPlaybackUrl(prepared.url)) return false;
@@ -1101,9 +1172,20 @@ export class PlaylistManager {
       if (!ok || !isCurrent()) return false;
 
       const previous = this.segment;
-      this.segment = { offset: seconds, release: prepared.release };
+      if (replacement) {
+        this.songs = [song];
+        this.activeSong = song;
+        this.playlistId = 0;
+        this.currentIndex = 0;
+        this.playMode = 'order';
+        this.autoAdvance = true;
+        this.randomPlayed.clear();
+        this.currentTransitionOffsetSec = transition;
+      }
+      this.segment = { offset: seconds, release: prepared.release, expiresAt: prepared.expiresAt };
       prepared = undefined;
       this.pendingSeek = null;
+      this.pausedByProbe = false;
       this.state = 'playing';
       this.hardStopped = false;
       this.deviceStopConfirmed = true;
@@ -1112,9 +1194,10 @@ export class PlaylistManager {
       this.resetAutoNextTimer(seconds);
       this.publishPlayback();
       releaseSegment(previous);
+      if (replacement?.lyric_source) this.fillLyricsAround();
       return true;
     } catch {
-      songloft.log.warn('[PlaylistManager] Unable to seek track');
+      songloft.log.warn('[PlaylistManager] Unable to prepare or play segment');
       return false;
     } finally {
       releaseSegment(prepared);
@@ -1369,19 +1452,21 @@ export class PlaylistManager {
     }
 
     for (const song of targets) {
-      if (!song || song.lyric_url || song.lyric_text || !song.source_data) {
+      if (!song || song.lyric_url || song.lyric_text || (!song.source_data && !song.lyric_source)) {
         continue;
       }
       // 打标记避免同一首歌被反复解析（切歌来回跳时会重复进入本函数）
       if (this.lyricFillInFlight.has(song)) continue;
       this.lyricFillInFlight.add(song);
 
-      void resolve(song)
+      void Promise.resolve().then(() => resolve(song))
         .then((lyric) => {
-          if (lyric) song.lyric_text = lyric;
+          if (!lyric || song.lyric_text || song.lyric_url) return;
+          if (song.lyric_source ? this.activeSong !== song : !this.songs.includes(song)) return;
+          song.lyric_text = lyric;
         })
-        .catch((e) => {
-          songloft.log.info('[PlaylistManager] lyric fill skipped: ' + String(e));
+        .catch(() => {
+          songloft.log.info('[PlaylistManager] lyric fill skipped');
         })
         .finally(() => {
           this.lyricFillInFlight.delete(song);
@@ -1714,7 +1799,7 @@ export class PlaylistManagerMap {
    * 获取或创建播放管理器
    * 若设备配置中存有 playlistId，则自动恢复播放列表（不自动开始播放）
    */
-  async getOrCreate(accountId: string, deviceId: string): Promise<PlaylistManager> {
+  async getOrCreate(accountId: string, deviceId: string, skipRestore = false): Promise<PlaylistManager> {
     const key = this.makeKey(accountId, deviceId);
     const existing = this.managers.get(key);
     if (existing) {
@@ -1726,7 +1811,7 @@ export class PlaylistManagerMap {
     this.managers.set(key, manager);
 
     // 尝试从配置中恢复播放列表状态（不自动播放）
-    await this.restoreFromConfig(manager, accountId, deviceId);
+    if (!skipRestore) await this.restoreFromConfig(manager, accountId, deviceId);
 
     return manager;
   }
@@ -1778,6 +1863,7 @@ export class PlaylistManagerMap {
    * 从配置中恢复播放列表（不自动播放）
    */
   private async restoreFromConfig(manager: PlaylistManager, accountId: string, deviceId: string): Promise<void> {
+    const epoch = manager.getControlEpoch();
     try {
       const devices = await this.configManager.getDevices(accountId);
       const devCfg = devices.find(d => d.device_id === deviceId);
@@ -1800,7 +1886,7 @@ export class PlaylistManagerMap {
         songloft.log.warn('[PlaylistManagerMap] Failed to load songs via bridge: ' + String(e));
       }
 
-      if (songs.length > 0) {
+      if (songs.length > 0 && manager.getControlEpoch() === epoch) {
         const startIndex = devCfg.current_song_index || 0;
         const playMode = (devCfg.play_mode || 'order') as PlayMode;
         manager.initWithSongs(songs, startIndex, playMode, devCfg.playlist_id);

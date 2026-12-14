@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { decodeLyricBytes, resolveMusicLyric } from '../../src/music/platforms/lyrics';
+import { clearLyricCache, decodeLyricBytes, resolveMusicLyric } from '../../src/music/platforms/lyrics';
 
 const originalCrypto = globalThis.crypto;
 
@@ -9,6 +9,8 @@ function jsonResponse(data: unknown): Response {
 
 describe('resolveMusicLyric', () => {
   afterEach(() => {
+    clearLyricCache();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     Object.defineProperty(globalThis, 'crypto', {
@@ -20,6 +22,130 @@ describe('resolveMusicLyric', () => {
   it('decodes UTF-8 lyric bytes', () => {
     const text = '[00:00.00]风起天阑\n[00:05.00]第二句';
     expect(decodeLyricBytes(new TextEncoder().encode(text))).toBe(text);
+  });
+
+  const song = (songmid: string) => ({
+    source: 'kw', name: '模拟曲目', singer: '模拟歌手', album: '模拟专辑', duration: 180, songmid,
+  });
+  const line = (text: string) => jsonResponse({ data: { lrclist: [{ time: '1.00', lineLyric: text }] } });
+
+  it('shares in-flight and successful lyrics by precise platform ID only', async () => {
+    const fetchMock = vi.fn(async (url: string) => url.includes('qq.com')
+      ? jsonResponse({ lyric: Buffer.from('[00:01.00]另一平台').toString('base64') })
+      : line(url.includes('musicId=201&') ? '原版' : '重制版'));
+    vi.stubGlobal('fetch', fetchMock);
+    const [a, b] = await Promise.all([
+      resolveMusicLyric('kw', song('201')),
+      resolveMusicLyric('kw', { ...song(''), musicId: '201' }),
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toMatch(/^https:\/\/www\.kuwo\.cn\/openapi\//);
+    a.lyric = 'caller mutation';
+    expect(b.lyric).toContain('原版');
+    expect((await resolveMusicLyric('kw', song('201'))).lyric).toContain('原版');
+    expect((await resolveMusicLyric('kw', song('202'))).lyric).toContain('重制版');
+    expect((await resolveMusicLyric('tx', { ...song('201'), source: 'tx' })).lyric).toContain('另一平台');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses the first successful result when the primary hangs, even without AbortController', async () => {
+    vi.useFakeTimers();
+    const response = line('移动端');
+    const late = line('过期响应');
+    vi.stubGlobal('AbortController', undefined);
+    let finish!: (value: Response) => void;
+    const fetchMock = vi.fn((url: string) => url.startsWith('http://m.kuwo.cn/')
+      ? Promise.resolve(response) : new Promise<Response>(resolve => { finish = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = resolveMusicLyric('kw', song('203'));
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect((await result).lyric).toContain('移动端');
+    finish(late);
+    await vi.advanceTimersByTimeAsync(9000);
+    expect((await resolveMusicLyric('kw', song('203'))).lyric).toContain('移动端');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('starts mobile immediately on primary failure and does not request the redirecting hosts', async () => {
+    const fetchMock = vi.fn(async (url: string) => url.startsWith('http://m.kuwo.cn/')
+      ? line('移动端') : jsonResponse({ data: null }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect((await resolveMusicLyric('kw', song('204'))).lyric).toContain('移动端');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/^http:\/\/m\.kuwo\.cn\//);
+  });
+
+  it('bounds unresponsive requests below 7 seconds, removes failed flights and retries next time', async () => {
+    vi.useFakeTimers();
+    let loaded = false;
+    const fetchMock = vi.fn(() => loaded ? Promise.resolve(line('恢复')) : new Promise<Response>(() => {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const failed = vi.fn();
+    const result = resolveMusicLyric('kw', song('205')).catch(failed);
+    await vi.advanceTimersByTimeAsync(6999);
+    expect(failed).toHaveBeenCalledTimes(1);
+    await result;
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
+    loaded = true;
+    expect((await resolveMusicLyric('kw', song('205'))).lyric).toContain('恢复');
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('expires positive entries and evicts the least recently used ID after 64 entries', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => line('模拟行'));
+    vi.stubGlobal('fetch', fetchMock);
+    for (let i = 1; i <= 64; ++i) await resolveMusicLyric('kw', song(String(i)));
+    await resolveMusicLyric('kw', song('1'));
+    await resolveMusicLyric('kw', song('65'));
+    await resolveMusicLyric('kw', song('1'));
+    expect(fetchMock).toHaveBeenCalledTimes(65);
+    await resolveMusicLyric('kw', song('2'));
+    expect(fetchMock).toHaveBeenCalledTimes(66);
+    await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+    await resolveMusicLyric('kw', song('1'));
+    expect(fetchMock).toHaveBeenCalledTimes(67);
+  });
+
+  it('releases non-Kuwo requests that never respond and ignores their late completion', async () => {
+    vi.useFakeTimers();
+    const tx = { ...song('tx-timeout'), source: 'tx' };
+    const encoded = (text: string) => jsonResponse({ lyric: Buffer.from(text).toString('base64') });
+    let finish!: (response: Response) => void;
+    const fetchMock = vi.fn(async () => encoded('[00:01.00]新结果'))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    const failed = vi.fn();
+    const result = resolveMusicLyric('tx', tx).catch(failed);
+    await vi.advanceTimersByTimeAsync(7500);
+    expect(failed).toHaveBeenCalledTimes(1);
+    await result;
+    expect((await resolveMusicLyric('tx', tx)).lyric).toContain('新结果');
+    finish(encoded('[00:01.00]旧结果'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await resolveMusicLyric('tx', tx)).lyric).toContain('新结果');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not repopulate cleared entries or retain oversized results', async () => {
+    let finish!: (response: Response) => void;
+    const fetchMock = vi.fn(async () => line('新结果'))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve; }))
+      .mockImplementationOnce(async () => line('x'.repeat(50 * 1024)));
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = resolveMusicLyric('kw', song('302'));
+    clearLyricCache();
+    finish(line('旧结果'));
+    await pending;
+    expect((await resolveMusicLyric('kw', song('302'))).lyric.length).toBeGreaterThan(49 * 1024);
+    expect((await resolveMusicLyric('kw', song('302'))).lyric).toContain('新结果');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('decodes QQ lyrics and translated lyrics', async () => {

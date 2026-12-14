@@ -26,7 +26,7 @@ const (
 	maxDownload = 128 << 20
 	maxLocal    = 512 << 20
 	cacheTTL    = time.Hour
-	budget      = 9700 * time.Millisecond
+	budget      = 18 * time.Second
 )
 
 var denied = errors.New("invalid or unsupported")
