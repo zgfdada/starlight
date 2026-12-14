@@ -128,7 +128,7 @@ export function registerDeviceHandlers(
       if (!ok) {
         return jsonResponse({ success: false, error: 'failed to play url' });
       }
-      updateDeviceStatusCache(account_id, device_id, { state: 'playing', position: 0 });
+      updateDeviceStatusCache(account_id, device_id, { state: 'playing', position: 0, duration: 0 });
       return jsonResponse({ success: true, data: { message: 'playing url' } });
     } catch (e: any) {
       return jsonResponse({ success: false, error: e.message || String(e) });
@@ -161,7 +161,7 @@ export function registerDeviceHandlers(
         // 开始浏览器播放，而音箱其实还在响。缓存说谎还会让后续排查跑偏。
         return jsonResponse({ success: false, error: 'failed to pause' });
       }
-      updateDeviceStatusCache(account_id, device_id, { state: 'paused' });
+      updateDeviceStatusCache(account_id, device_id, { state: 'paused', position: manager?.getPosition?.() });
       return jsonResponse({ success: true, data: { message: 'paused' } });
     } catch (e: any) {
       return jsonResponse({ success: false, error: e.message || String(e) });
@@ -196,7 +196,7 @@ export function registerDeviceHandlers(
       if (!ok) {
         return jsonResponse({ success: false, error: 'failed to resume' });
       }
-      updateDeviceStatusCache(account_id, device_id, { state: 'playing' });
+      updateDeviceStatusCache(account_id, device_id, { state: 'playing', position: resumeManager?.getPosition?.() });
       return jsonResponse({ success: true, data: { message: 'resumed' } });
     } catch (e: any) {
       return jsonResponse({ success: false, error: e.message || String(e) });
@@ -288,11 +288,22 @@ export function registerDeviceHandlers(
         });
       }
 
+      const manager = playlistManagerMap?.get?.(account_id, device_id);
+      const epoch = manager?.getControlEpoch?.();
       const raw = await getOrFetchDeviceStatus(account_id, device_id, () => minaService.getPlayerStatus(account_id, device_id));
+      const current = getDeviceStatusCache(account_id, device_id);
+      if (current !== cached || epoch !== manager?.getControlEpoch?.()) {
+        const status = manager?.getStatus?.();
+        const state = status?.state ?? current?.state ?? 'unknown';
+        return jsonResponse({ success: true, data: {
+          state, position: status?.position ?? current?.position ?? 0,
+          volume: current?.volume ?? null, is_playing: state === 'playing',
+        } });
+      }
       const info = raw?.data?.info;
 
       let state = 'unknown';
-      let position = 0;
+      let position = manager?.getPosition?.() ?? 0;
       let volume: number | null = cached?.volume ?? null;
 
       if (typeof info === 'string') {
@@ -309,7 +320,13 @@ export function registerDeviceHandlers(
 
           if (parsed.play_song_detail) {
             const d = parsed.play_song_detail;
-            if (typeof d.position === 'number') position = Math.floor(d.position / 1000);
+            if (typeof d.duration === 'number' && (state === 'playing' || state === 'paused')) {
+              manager?.observeDuration?.(Math.floor(d.duration / 1000));
+            }
+            if (typeof d.position === 'number') {
+              const rawSeconds = Math.floor(d.position / 1000);
+              position = manager?.absolutePosition?.(rawSeconds) ?? rawSeconds;
+            }
           }
         } catch (e: any) {
           songloft.log.warn('[/mina/status] parse failed: ' + String(e));
@@ -319,7 +336,9 @@ export function registerDeviceHandlers(
       // 解析失败时 state 仍是 unknown，此时不能回写共享缓存：
       // /player/status 会读到 unknown + position 0，把前端进度条清零。
       if (state !== 'unknown') {
-        updateDeviceStatusCache(account_id, device_id, { state, position, volume: volume ?? undefined });
+        updateDeviceStatusCache(account_id, device_id, {
+          state, position, duration: manager?.getCurrentSong?.()?.duration, volume: volume ?? undefined,
+        });
       }
 
       return jsonResponse({

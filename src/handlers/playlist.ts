@@ -9,37 +9,11 @@ import { MinaService } from '../service/service';
 import { isPlayMode } from '../player/modes';
 import type { PlayMode } from '../types';
 
-/** 设备播放状态缓存（避免多调用方重复查询设备） */
-export interface DeviceStatusCache {
-  volume: number;
-  state: string;
-  position: number;  // 秒
-  duration: number;  // 秒
-  timestamp: number;
-  volumeLockedUntil: number;  // 用户显式设置音量后锁定期截止时间戳
-}
-const deviceStatusCache: Map<string, DeviceStatusCache> = new Map();
-const deviceStatusInflight: Map<string, Promise<any>> = new Map();
-export const DEVICE_STATUS_TTL = 4000; // 4秒缓存，略短于前端5秒轮询间隔
-
-/** 主动更新设备状态缓存（供外部调用，如 playURL 成功后刷新） */
-export function updateDeviceStatusCache(accountId: string, deviceId: string, data: Partial<DeviceStatusCache> & { lockVolume?: boolean }): void {
-  const key = accountId + ':' + deviceId;
-  const existing = deviceStatusCache.get(key);
-  deviceStatusCache.set(key, {
-    volume: data.volume ?? existing?.volume ?? -1,
-    state: data.state ?? existing?.state ?? 'idle',
-    position: data.position ?? existing?.position ?? 0,
-    duration: data.duration ?? existing?.duration ?? 0,
-    timestamp: Date.now(),
-    volumeLockedUntil: data.lockVolume ? Date.now() + 10000 : (existing?.volumeLockedUntil ?? 0),
-  });
-}
-
-/** 读取设备状态缓存（供 /mina/status 探针使用） */
-export function getDeviceStatusCache(accountId: string, deviceId: string): DeviceStatusCache | undefined {
-  return deviceStatusCache.get(accountId + ':' + deviceId);
-}
+import {
+  DEVICE_STATUS_TTL, deviceStatusCache, deviceStatusInflight, getDeviceStatusCache, updateDeviceStatusCache,
+} from '../player/status_cache';
+export { DEVICE_STATUS_TTL, getDeviceStatusCache, updateDeviceStatusCache } from '../player/status_cache';
+export type { DeviceStatusCache } from '../player/status_cache';
 
 /**
  * 在本地没有托管歌单时读取设备真实状态，支持切换宿主/外部队列的播放状态。
@@ -269,6 +243,7 @@ export function registerPlaylistHandlers(
 
       // 检查是否处于 paused 状态，如果是则恢复
       if (status.state === 'paused') {
+        const pending = manager.hasPendingSeek?.() || manager.hasActiveSegment?.();
         const ok = await manager.resumePlayback();
         if (ok) {
           updateDeviceStatusCache(account_id, device_id, { state: 'playing', position: manager.getStatus().position });
@@ -281,6 +256,7 @@ export function registerPlaylistHandlers(
             },
           });
         }
+        if (pending) return jsonResponse({ success: false, error: 'unable to resume selected position' });
         if (status.playlist_id === 0) {
           const replayed = await manager.replayCurrent();
           if (!replayed) {
@@ -433,7 +409,7 @@ export function registerPlaylistHandlers(
       }
 
       updateDeviceStatusCache(account_id, device_id, {
-        state: 'playing',
+        state: manager.hasPendingSeek?.() ? 'paused' : 'playing',
         position: targetSeconds,
       });
 
@@ -461,7 +437,8 @@ export function registerPlaylistHandlers(
       }
 
       const manager = await playlistManagerMap.getOrCreate(account_id, device_id);
-      const localStatus = manager.getStatus();
+      let localStatus = manager.getStatus();
+      const epoch = manager.getControlEpoch?.();
       const cacheKey = account_id + ':' + device_id;
       const now = Date.now();
 
@@ -506,12 +483,13 @@ export function registerPlaylistHandlers(
         // 与下方缓存未命中分支用同一个判据：仅当停止确实成功才压制，否则
         // 4 秒缓存窗口内仍会谎报 stopped（两条分支必须同时改，只改一条等于没改）。
         const cachedStopAuthoritative = manager.isStopAuthoritative();
-        const reportState = cachedStopAuthoritative ? 'stopped' : cached.state;
-        const reportPosition = cachedStopAuthoritative ? 0 : position;
+        const stoppedForPause = cached.state === 'stopped' && manager.isPausedByStop?.();
+        const reportState = cachedStopAuthoritative ? 'stopped' : stoppedForPause ? 'paused' : cached.state;
+        const reportPosition = cachedStopAuthoritative ? 0 : stoppedForPause ? localStatus.position : position;
 
         return jsonResponse({
           success: true,
-          data: { ...localStatus, state: reportState, position: reportPosition, duration, volume: cached.volume },
+          data: { ...localStatus, state: reportState, is_playing: reportState === 'playing', position: reportPosition, duration, volume: cached.volume },
         });
       }
 
@@ -520,8 +498,13 @@ export function registerPlaylistHandlers(
       let realPosition = localStatus.position;
       let realDuration = localStatus.duration;
       let realState = localStatus.state;
+      const superseded = () => cached !== deviceStatusCache.get(cacheKey) || epoch !== manager.getControlEpoch?.();
+      const latestStatus = () => jsonResponse({ success: true, data: {
+        ...manager.getStatus(), volume: deviceStatusCache.get(cacheKey)?.volume ?? volume,
+      } });
       try {
-        const raw = await minaService.getPlayerStatus(account_id, device_id);
+        const raw = await getOrFetchDeviceStatus(account_id, device_id, () => minaService.getPlayerStatus(account_id, device_id));
+        if (superseded()) return latestStatus();
         const info = raw?.data?.info;
         if (typeof info === 'string') {
           const parsed = JSON.parse(info);
@@ -535,14 +518,24 @@ export function registerPlaylistHandlers(
           else if (parsed.status === 0) realState = 'stopped';
           if (parsed.play_song_detail) {
             const d = parsed.play_song_detail;
-            if (typeof d.position === 'number') realPosition = Math.floor(d.position / 1000);
-            if (typeof d.duration === 'number') realDuration = Math.floor(d.duration / 1000);
+            if (typeof d.position === 'number') {
+              const rawSeconds = Math.floor(d.position / 1000);
+              realPosition = manager.absolutePosition?.(rawSeconds) ?? rawSeconds;
+            }
+            if (typeof d.duration === 'number') {
+              realDuration = Math.floor(d.duration / 1000);
+              if (realState === 'playing' || realState === 'paused') {
+                manager.observeDuration?.(realDuration);
+                localStatus = manager.getStatus();
+              }
+            }
           }
         }
       } catch (e: any) {
         songloft.log.warn('[player/status] getPlayerStatus failed: ' + String(e));
       }
 
+      if (superseded()) return latestStatus();
       // 本地歌曲 duration（来自文件元数据）比设备报告的更可靠，
       // 设备在 MUSIC 模式（keepLight=true）下经常报告错误的 duration
       if (localStatus.duration > 0) {
@@ -581,12 +574,13 @@ export function registerPlaylistHandlers(
       // 但仅限「停止确实成功」：设备拒绝 stop 时本地也是 stopped，若照样压制，
       // 探针明明回报 playing 也会被盖掉，接口会永久谎报 stopped。
       const stopAuthoritative = manager.isStopAuthoritative();
-      const reportState = stopAuthoritative ? 'stopped' : realState;
-      const reportPosition = stopAuthoritative ? 0 : realPosition;
+      const stoppedForPause = realState === 'stopped' && manager.isPausedByStop?.();
+      const reportState = stopAuthoritative ? 'stopped' : stoppedForPause ? 'paused' : realState;
+      const reportPosition = stopAuthoritative ? 0 : stoppedForPause ? localStatus.position : realPosition;
 
       return jsonResponse({
         success: true,
-        data: { ...localStatus, state: reportState, position: reportPosition, duration: realDuration, volume },
+        data: { ...localStatus, state: reportState, is_playing: reportState === 'playing', position: reportPosition, duration: realDuration, volume },
       });
     } catch (e: any) {
       return jsonResponse({ success: false, error: e.message || String(e) });

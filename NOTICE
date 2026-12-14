@@ -1,0 +1,7 @@
+Starlight is derived from the Songloft Starlight project by snakeJohn and contributors.
+Original source https://github.com/snakeJohn/starlight
+Base commit 66b795b0b84b07bd7e1f9ebeadec5a105ec76b11
+
+The zgfdada compatibility fork adds playlist-preserving speaker seek, a bounded
+audio segment helper, playback state handling, tests and build instructions.
+The original Starlight authors do not maintain this fork.

@@ -1,5 +1,15 @@
 # Starlight
 
+## 音箱进度跳转兼容分支
+
+本分支从 [snakeJohn/starlight](https://github.com/snakeJohn/starlight/tree/66b795b0b84b07bd7e1f9ebeadec5a105ec76b11) 派生，保留原作者署名与 Apache 2.0 许可。下方归档公告来自上游。这里维护的是独立兼容补丁。
+
+对支持的本地和在线歌曲，播放器可以从指定时间开始生成 MP3 片段，沿用当前歌单、曲目索引和播放模式。暂停时拖动只记录位置，继续时才投放。播放中的跳转会先校验音频。旧请求遇到切歌或停止时会失效。
+
+请先阅读 [构建、使用和限制](docs/playlist-seek.md)。构建带跳转能力的插件请运行 `npm run build:seek`。不提供任何账号、音源、密钥或歌曲。
+
+## 上游说明
+
 > [!WARNING]
 > **本项目已停止维护并归档（Archived）**
 >

@@ -6,6 +6,7 @@
   "scripts": {
     "prebuild": "node scripts/clean-dist.mjs",
     "build": "node scripts/build-plugin.mjs",
+    "build:seek": "node scripts/build-seek.mjs",
     "dev": "songloft-plugin dev",
     "validate": "songloft-plugin validate",
     "typecheck": "tsc --noEmit",

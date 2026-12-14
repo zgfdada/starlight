@@ -380,17 +380,28 @@ export class MinaHTTPClient {
   /**
    * 使用 player_play_url 播放 URL
    */
-  async playURL(deviceId: string, url: string, keepLight = false): Promise<boolean> {
+  /** A segment is time-sensitive: no lyric lookup, alternate API, or replay. */
+  async playSegmentOnce(deviceId: string, url: string, hardware: string, extraModels: string[],
+    keepLight: boolean, customAudioId: string | undefined, isCurrent: () => boolean): Promise<boolean> {
+    if (!isCurrent()) return false;
+    return needUsePlayMusicAPI(hardware, extraModels)
+      ? this.playByMusicURL(deviceId, url, keepLight, customAudioId, '', isCurrent)
+      : this.playURL(deviceId, url, keepLight, isCurrent);
+  }
+
+  async playURL(deviceId: string, url: string, keepLight = false, isCurrent?: () => boolean): Promise<boolean> {
     this.beginMediaOperation(deviceId);
     const message = { url, type: keepLight ? 1 : 2, media: 'app_ios' };
-    const result = await this.ubusRequest(deviceId, 'player_play_url', 'mediaplayer', message, 'play-url');
+    const result = isCurrent
+      ? await this.ubusRequest(deviceId, 'player_play_url', 'mediaplayer', message, '', undefined, 'default', '', isCurrent)
+      : await this.ubusRequest(deviceId, 'player_play_url', 'mediaplayer', message, 'play-url');
     return this.isDeviceResultOK(result, 'player_play_url');
   }
 
   /**
    * 使用 player_play_music 播放 URL（用于部分设备型号）
    */
-  async playByMusicURL(deviceId: string, audioUrl: string, keepLight = false, customAudioId?: string, logLabel = 'play-music'): Promise<boolean> {
+  async playByMusicURL(deviceId: string, audioUrl: string, keepLight = false, customAudioId?: string, logLabel = 'play-music', isCurrent?: () => boolean): Promise<boolean> {
     this.beginMediaOperation(deviceId);
     // 默认封面
     const audioId = customAudioId || DEFAULT_MUSIC_AUDIO_ID;
@@ -425,7 +436,9 @@ export class MinaHTTPClient {
       music: JSON.stringify(music),
     };
 
-    const result = await this.ubusRequest(deviceId, 'player_play_music', 'mediaplayer', message, logLabel);
+    const result = isCurrent
+      ? await this.ubusRequest(deviceId, 'player_play_music', 'mediaplayer', message, '', undefined, 'default', '', isCurrent)
+      : await this.ubusRequest(deviceId, 'player_play_music', 'mediaplayer', message, logLabel);
     return this.isDeviceResultOK(result, 'player_play_music');
   }
 
@@ -765,6 +778,7 @@ export class MinaHTTPClient {
     signal?: AbortSignal,
     queueKind: UbusQueueKind = 'default',
     queueOwnerId = '',
+    isCurrent?: () => boolean,
   ): Promise<UbusResponse | null> {
     const previous = this.ubusQueues.get(deviceId);
     const entry = this.createUbusQueueEntry(queueKind);
@@ -832,7 +846,8 @@ export class MinaHTTPClient {
       // The cancellation branch makes the caller return promptly even when the
       // host fetch implementation ignores AbortSignal. The underlying request
       // may still settle later, but its result is intentionally discarded.
-      const request = this.doUbusRequest(deviceId, method, path, message, logLabel, signal);
+      if (isCurrent && !isCurrent()) return null;
+      const request = this.doUbusRequest(deviceId, method, path, message, logLabel, signal, !isCurrent);
       return await Promise.race([
         request,
         entry.cancelPromise.then(() => null),
@@ -913,7 +928,7 @@ export class MinaHTTPClient {
     return entry;
   }
 
-  private async doUbusRequest(deviceId: string, method: string, path: string, message: Record<string, unknown>, logLabel = '', signal?: AbortSignal): Promise<UbusResponse | null> {
+  private async doUbusRequest(deviceId: string, method: string, path: string, message: Record<string, unknown>, logLabel = '', signal?: AbortSignal, retryAuth = true): Promise<UbusResponse | null> {
     const apiUrl = `${MINA_API_BASE_URL}/remote/ubus`;
     const requestId = this.generateRequestId();
 
@@ -933,7 +948,7 @@ export class MinaHTTPClient {
       songloft.log.info(`[MinaClient] ${logLabel} ubus request device=${deviceId} path=${path} method=${method} request_id=${requestId} message=${this.summarizeUbusMessageForLog(message)}`);
     }
 
-    const result = await this.doPostRequest<UbusResponse>(apiUrl, body, logLabel, undefined, signal);
+    const result = await this.doPostRequest<UbusResponse>(apiUrl, body, logLabel, undefined, signal, retryAuth);
 
     // 如果401并且有回调，尝试刷新
     if (result === null) {
@@ -1052,7 +1067,7 @@ export class MinaHTTPClient {
   /**
    * 执行 POST 请求（带401重试）
    */
-  private async doPostRequest<T>(url: string, body: string, logLabel = '', transformResponseText?: (text: string) => string, signal?: AbortSignal): Promise<T | null> {
+  private async doPostRequest<T>(url: string, body: string, logLabel = '', transformResponseText?: (text: string) => string, signal?: AbortSignal, retryAuth = true): Promise<T | null> {
     const headers: Record<string, string> = {
       'User-Agent': this.userAgent,
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -1075,6 +1090,7 @@ export class MinaHTTPClient {
 
     // 401 处理
     if (response.status === 401) {
+      if (!retryAuth) return null;
       if (logLabel) {
         songloft.log.warn(`[MinaClient] ${logLabel} HTTP POST got 401, refreshing token`);
       }

@@ -33,6 +33,33 @@ describe('MIoT playback API model detection', () => {
     expect(needUsePlayMusicAPI('LX05')).toBe(true);
   });
 
+  it('sends a segment to L05B only once even if the device refuses', async () => {
+    const client = createClient();
+    const send = vi.spyOn(client, 'ubusRequest').mockResolvedValue(null);
+    expect(await client.playSegmentOnce('speaker', 'https://audio.test/clip.mp3', 'L05B', [], false, undefined, () => true)).toBe(false);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toBe('player_play_music');
+  });
+
+  it('drops a superseded seek even if it already entered the device queue', async () => {
+    const client = createClient();
+    let finish!: () => void;
+    const fetchMock = vi.fn(async () => {
+      await new Promise<void>(resolve => { finish = resolve; });
+      return { status: 200, ok: true, headers: {}, text: async () => '{"code":0,"data":{}}' } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const read = client.getPlayerStatus('speaker');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    let current = true;
+    const pending = client.playSegmentOnce('speaker', 'https://audio.test/clip.mp3', 'L05B', [], false, undefined, () => current);
+    current = false;
+    finish();
+    await read;
+    expect(await pending).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('falls back to player_play_url when player_play_music fails for Music API models', async () => {
     const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
       const body = new URLSearchParams(String(init?.body));

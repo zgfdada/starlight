@@ -18,6 +18,7 @@
     "playlists.write",
     "inter-plugin",
     "command",
+    "fs",
     "jsenv",
     "websocket"
   ],
@@ -27,6 +28,7 @@
   "zipHash": "d279864611f18258ccaa5eb695d366888ebd7a1336ff1ecb9bee24709a352cd2",
   "releaseVersion": "V-2026.08.29.12.07",
   "publicPaths": [
+    "/seek-audio/",
     "/hello",
     "/id",
     "/ah",

@@ -7,6 +7,8 @@
 import { ConfigManager } from '../config/manager';
 import { MinaService } from '../service/service';
 import { URLBuilder } from './url_builder';
+import { canSegment, prepareSegment } from './segment';
+import { updateDeviceStatusCache } from './status_cache';
 import { getHostBaseUrl, setHostBaseUrl, callHostAPI } from '../utils/http';
 import { fetchWithTimeout } from '../utils/fetch_timeout';
 import type { PlayState, PlayMode, PlayerStatus } from '../types';
@@ -117,6 +119,15 @@ function normalizeTransitionOffset(value: unknown): number {
     return 0;
   }
   return Math.max(-MAX_TRANSITION_OFFSET_SEC, Math.min(MAX_TRANSITION_OFFSET_SEC, value));
+}
+
+// Cleanup must not make an accepted playback request look like a failed write.
+function releaseSegment(segment?: { release: () => void } | null): void {
+  try {
+    segment?.release();
+  } catch {
+    songloft.log.warn('[PlaylistManager] Unable to release segment');
+  }
 }
 
 function recordSpeakerPlaybackDiagnostic(
@@ -305,6 +316,10 @@ export class PlaylistManager {
   private pauseVerificationsInFlight = 0;
   /** Invalidates post-await commits from older playback control operations. */
   private controlOperationEpoch = 0;
+  // Only a song that actually reached the speaker owns the seek cursor.
+  private activeSong: PlayerSong | null = null;
+  private segment: { offset: number; release: () => void } | null = null;
+  private pendingSeek: number | null = null;
   private _lastLoadNotFound: boolean = false; // 上次 loadPlaylistSongs 失败是否因歌单不存在(ID 过期)
 
   constructor(
@@ -337,6 +352,7 @@ export class PlaylistManager {
    */
   async play(playlistId: number, startIndex?: number, mode?: PlayMode, opts?: { randomStart?: boolean }): Promise<boolean> {
     const controlEpoch = ++this.controlOperationEpoch;
+    this.clearSeek();
     // 立即停止定时器和重置状态，防止 loadPlaylistSongs 期间旧定时器触发 onSongFinished
     this.stopCheckTimer();
     this.state = 'idle';
@@ -392,6 +408,7 @@ export class PlaylistManager {
    */
   async playPlaylistFromSong(playlistId: number, songId: number, mode?: PlayMode, fallbackIndex?: number): Promise<boolean> {
     const controlEpoch = ++this.controlOperationEpoch;
+    this.clearSeek();
     this.stopCheckTimer();
     this.state = 'idle';
     this.playStartTimeMs = 0;
@@ -458,6 +475,7 @@ export class PlaylistManager {
     options: PlayStandaloneOptions = {},
   ): Promise<boolean> {
     const controlEpoch = ++this.controlOperationEpoch;
+    this.clearSeek();
     this.stopCheckTimer();
     this.clearVoiceSuspend();
     this.state = 'idle';
@@ -538,6 +556,9 @@ export class PlaylistManager {
         }
         if (pauseResult === 'stopped') {
           this.hardStopped = true;
+          if (this.segment && this.activeSong && !this.hasPendingSeek()) {
+            this.pendingSeek = Math.min(this.getPosition(), this.activeSong.duration - 1);
+          }
         } else if (pauseResult === 'failed') {
           songloft.log.warn(
             `[PlaylistManager] Device refused to pause account=${this.accountId} device=${this.deviceId}; speaker may still be audible`,
@@ -548,6 +569,7 @@ export class PlaylistManager {
       }
     }
 
+    if (pauseResult !== 'failed') this.publishPlayback();
     songloft.log.info(`[PlaylistManager] Playback paused at ${this.pausedElapsedSec.toFixed(1)}s`);
     return pauseResult !== 'failed';
   }
@@ -558,6 +580,7 @@ export class PlaylistManager {
   /** @returns 物理设备是否确实停止成功（与 pause() 同理，stopPlay 返回 boolean 而非抛错）。 */
   async stop(): Promise<boolean> {
     const controlEpoch = ++this.controlOperationEpoch;
+    this.clearSeek();
     this.stopCheckTimer();
     this.clearVoiceSuspend();
     this.state = 'stopped';
@@ -575,6 +598,7 @@ export class PlaylistManager {
     }
     if (controlEpoch === this.controlOperationEpoch) {
       this.deviceStopConfirmed = deviceStopped;
+      if (deviceStopped) this.publishPlayback();
     }
 
     songloft.log.info('[PlaylistManager] Playback stopped');
@@ -671,6 +695,7 @@ export class PlaylistManager {
    * 获取播放状态
    */
   getStatus(): PlayerStatus {
+    const seekable = this.canSeek();
     let currentSong: PlayerStatus['current_song'];
     let duration = 0;
     if (this.currentIndex >= 0 && this.currentIndex < this.songs.length) {
@@ -705,8 +730,8 @@ export class PlaylistManager {
       position: this.getPosition(),
       duration: duration,
       is_playing: this.state === 'playing',
-      can_seek: false,
-      seek_strategy: 'unsupported',
+      can_seek: seekable,
+      seek_strategy: !seekable ? 'unsupported' : this.activeSong?.type === 'remote' ? 'remote_segment' : 'local_segment',
     };
   }
 
@@ -766,6 +791,10 @@ export class PlaylistManager {
       return false;
     }
 
+    if (this.pendingSeek !== null) {
+      return this.playSegment(this.pendingSeek);
+    }
+
     if (this.hardStopped) {
       songloft.log.info('[PlaylistManager] Resume after hard stop requires replaying the current URL');
       return false;
@@ -795,6 +824,7 @@ export class PlaylistManager {
 
     this.state = 'playing';
 
+    this.publishPlayback();
     if (this.autoAdvance && song && song.duration > 0 && this.playStartTimeMs > 0) {
       const elapsedSec = (Date.now() - this.playStartTimeMs) / 1000;
       const remaining = this.autoAdvanceTargetDuration(song) - elapsedSec;
@@ -818,6 +848,8 @@ export class PlaylistManager {
    * 等新操作刚刚生效，旧请求不能再把音箱重新拉回播放状态。
    */
   async resumePlaybackWithFallback(): Promise<boolean> {
+    // Never replay the full track if a requested jump is rejected.
+    if (this.hasPendingSeek() || this.segment) return this.resumePlayback();
     const initialEpoch = this.controlOperationEpoch;
     const resumeWouldStart = (
       (this.state === 'playing' || this.state === 'paused')
@@ -846,7 +878,7 @@ export class PlaylistManager {
     };
 
     if (this.state === 'paused') {
-      return cap(this.pausedElapsedSec);
+      return cap(this.pendingSeek ?? this.pausedElapsedSec);
     }
     if (this.state !== 'playing' || this.playStartTimeMs === 0) {
       return 0;
@@ -859,6 +891,7 @@ export class PlaylistManager {
    */
   cleanup(): void {
     this.controlOperationEpoch += 1;
+    this.clearSeek();
     this.stopCheckTimer();
   }
 
@@ -869,6 +902,7 @@ export class PlaylistManager {
    */
   prepareForNewPlayback(): void {
     this.controlOperationEpoch += 1;
+    this.clearSeek();
     this.stopCheckTimer();
     this.clearVoiceSuspend();
     this.state = 'idle';
@@ -921,6 +955,11 @@ export class PlaylistManager {
     const elapsedSec = (Date.now() - this.playStartTimeMs) / 1000;
     const targetDuration = this.autoAdvanceTargetDuration(song);
     const remainingSec = targetDuration - elapsedSec;
+    // A real suspension cleared our timer. A late segment must be able to
+    // re-arm it when the same stream is back, even past the track midpoint.
+    if (this.segment && this.isVoiceSuspended()) {
+      return devicePositionSec >= this.segment.offset && devicePositionSec <= song.duration;
+    }
     if (remainingSec <= 15 || elapsedSec >= Math.max(45, targetDuration * 0.5)) {
       return false;
     }
@@ -967,17 +1006,119 @@ export class PlaylistManager {
    * 因为被语音唤醒打断后设备的 URL 播放状态已被清除。
    */
   async replayCurrent(): Promise<boolean> {
+    if (this.hasPendingSeek() || this.segment) return false;
     const controlEpoch = ++this.controlOperationEpoch;
     return this.playCurrent(controlEpoch);
   }
 
-  /**
-   * 当前 MIoT URL 播放通道没有确认可用的设备级 seek。
-   * 不通过重播同一 URL 和改写本地时间来伪造成功，避免 UI 与音箱真实播放错位。
-   */
-  async seekToPosition(_targetSeconds: number): Promise<boolean> {
-    songloft.log.warn('[PlaylistManager] seekToPosition: unsupported by current MIoT URL playback transport');
-    return false;
+  hasPendingSeek(): boolean {
+    return this.pendingSeek !== null;
+  }
+
+  hasActiveSegment(): boolean {
+    return this.segment !== null;
+  }
+
+  /** A verified stop used for pause remains logically resumable. */
+  isPausedByStop(): boolean {
+    return this.state === 'paused' && this.hardStopped;
+  }
+
+  getControlEpoch(): number {
+    return this.controlOperationEpoch;
+  }
+
+  // All playback paths, including bridge play, voice and automatic queue
+  // advances, supersede the preceding track's physical-status snapshot.
+  private publishPlayback(): void {
+    updateDeviceStatusCache(this.accountId, this.deviceId, {
+      state: this.state, position: this.getPosition(), duration: this.getCurrentSong()?.duration || 0,
+    });
+  }
+
+  /** Fill missing direct-stream metadata once, never with a shorter segment duration. */
+  observeDuration(seconds: number): void {
+    const song = this.activeSong;
+    if (!song || this.getCurrentSong() !== song || song.type !== 'remote' || song.is_live
+      || (this.state !== 'playing' && this.state !== 'paused') || song.duration > 0
+      || !Number.isFinite(seconds) || seconds < 8 || seconds > 1200) return;
+    song.duration = seconds;
+    if (this.state === 'playing' && this.autoAdvance && !this.isVoiceSuspended()) {
+      this.resetAutoNextTimer();
+    }
+  }
+
+  /** Convert raw speaker time exactly once, before caching or timer calibration. */
+  absolutePosition(rawSeconds: number): number {
+    if (this.pendingSeek !== null) return this.pendingSeek;
+    if (!Number.isFinite(rawSeconds) || rawSeconds < 0) return this.getPosition();
+    if (!this.segment || !this.activeSong) return rawSeconds;
+    return Math.min(this.activeSong.duration, this.segment.offset + rawSeconds);
+  }
+
+  private canSeek(): boolean {
+    const song = this.getCurrentSong();
+    return (this.state === 'playing' || this.state === 'paused')
+      && !this.isVoiceSuspended() && this.pauseVerificationsInFlight === 0
+      && song !== null && song === this.activeSong
+      && canSegment(song);
+  }
+
+  private clearSeek(): void {
+    const previous = this.segment;
+    this.segment = null;
+    this.pendingSeek = null;
+    this.activeSong = null;
+    releaseSegment(previous);
+  }
+
+  async seekToPosition(targetSeconds: number): Promise<boolean> {
+    if (!this.canSeek() || !this.activeSong || !Number.isFinite(targetSeconds)
+      || targetSeconds < 0 || targetSeconds > this.activeSong.duration - 1) return false;
+    if (this.state === 'paused') {
+      ++this.controlOperationEpoch;
+      this.pendingSeek = targetSeconds;
+      this.publishPlayback();
+      return true;
+    }
+    return this.playSegment(targetSeconds);
+  }
+
+  private async playSegment(seconds: number): Promise<boolean> {
+    const song = this.activeSong;
+    if (!song || !this.canSeek() || seconds > song.duration - 1) return false;
+    const epoch = ++this.controlOperationEpoch;
+    const isCurrent = () => epoch === this.controlOperationEpoch && this.getCurrentSong() === song;
+    let prepared: Awaited<ReturnType<typeof prepareSegment>> | undefined;
+    try {
+      // Old playback and its end timer remain live throughout preparation.
+      prepared = await prepareSegment(song, seconds);
+      if (!isCurrent() || !prepared.url || isLoopbackPlaybackUrl(prepared.url)) return false;
+      const ok = await this.minaService.playURL(this.accountId, this.deviceId, prepared.url, {
+        title: song.title || '',
+        artist: song.artist || '',
+      }, isCurrent);
+      if (!ok || !isCurrent()) return false;
+
+      const previous = this.segment;
+      this.segment = { offset: seconds, release: prepared.release };
+      prepared = undefined;
+      this.pendingSeek = null;
+      this.state = 'playing';
+      this.hardStopped = false;
+      this.deviceStopConfirmed = true;
+      this.pausedElapsedSec = 0;
+      this.playStartTimeMs = Date.now() - seconds * 1000;
+      this.resetAutoNextTimer(seconds);
+      this.publishPlayback();
+      releaseSegment(previous);
+      return true;
+    } catch {
+      songloft.log.warn('[PlaylistManager] Unable to seek track');
+      return false;
+    } finally {
+      releaseSegment(prepared);
+    }
   }
 
   /**
@@ -985,6 +1126,8 @@ export class PlaylistManager {
    */
   initWithSongs(songs: PlayerSong[], startIndex: number, playMode: PlayMode, playlistId: number): void {
     this.controlOperationEpoch += 1;
+    this.stopCheckTimer();
+    this.clearSeek();
     this.songs = songs;
     this.currentIndex = (startIndex >= 0 && startIndex < songs.length) ? startIndex : 0;
     this.playMode = playMode;
@@ -1062,6 +1205,7 @@ export class PlaylistManager {
    * 播放当前索引的歌曲
    */
   private async playCurrent(controlEpoch?: number): Promise<boolean> {
+    this.clearSeek();
     let attempts = 0;
     while (attempts < this.songs.length) {
       const result = await this.playCurrentOnce(controlEpoch);
@@ -1170,6 +1314,8 @@ export class PlaylistManager {
     this.clearVoiceSuspend();
     this.state = 'playing';
     this.playStartTimeMs = Date.now();
+    this.activeSong = song;
+    this.publishPlayback();
     this.pausedElapsedSec = 0;
     this.hardStopped = false;
     this.currentTransitionOffsetSec = transitionOffsetSec;
@@ -1454,6 +1600,7 @@ export class PlaylistManager {
       return;
     }
     const controlEpoch = ++this.controlOperationEpoch;
+    this.clearSeek();
 
     // 通知后端当前歌曲播放完成（触发 JS 插件播放事件广播）
     const finishedSong = this.songs[this.currentIndex];
@@ -1472,6 +1619,7 @@ export class PlaylistManager {
       songloft.log.info('[PlaylistManager] Once mode complete, stopping');
       this.state = 'stopped';
       this.playStartTimeMs = 0;
+      this.publishPlayback();
       return;
     }
 
@@ -1480,6 +1628,7 @@ export class PlaylistManager {
       songloft.log.info('[PlaylistManager] No next song, playback complete');
       this.state = 'stopped';
       this.playStartTimeMs = 0;
+      this.publishPlayback();
       return;
     }
 

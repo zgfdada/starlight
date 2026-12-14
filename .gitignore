@@ -14,5 +14,9 @@ coverage/
 .DS_Store
 .mimusic-dev.json
 .songloft-dev.json
+/bin/seek-audio
+/seek-cache/
+/segment-helper/segment-helper
+/segment-helper/segment-helper.exe
 
 _refs/

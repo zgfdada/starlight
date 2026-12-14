@@ -1,4 +1,5 @@
 import { createRouter } from '@songloft/plugin-sdk';
+import { serveSegment, clearSegments } from './player/segment';
 import type { HTTPRequest, HTTPResponse } from '@songloft/plugin-sdk';
 import { ConfigManager } from './config/manager';
 import { AccountManager } from './account/manager';
@@ -274,6 +275,7 @@ async function onDeinit(): Promise<void> {
   // Tear down live LX sync sockets so hot-reload does not leave orphan peers.
   lxSyncService?.dropAllConnections();
   playlistManagerMap?.cleanup();
+  clearSegments();
   authService?.cleanup();
   await runtimeManager?.close();
   await downloadRuntimeManager?.close();
@@ -281,6 +283,8 @@ async function onDeinit(): Promise<void> {
 }
 
 async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
+  const clip = serveSegment(req);
+  if (clip) return clip;
   // Public LX Music sync protocol (no JWT) — must run before normal API router.
   if (lxSyncService) {
     const protocol = await handleLxProtocolHttp(req, lxSyncService);

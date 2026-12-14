@@ -306,5 +306,5 @@ export interface PlayerStatus {
   duration: number;
   is_playing: boolean;
   can_seek: boolean;
-  seek_strategy: 'unsupported' | 'device';
+  seek_strategy: 'unsupported' | 'device' | 'local_segment' | 'remote_segment';
 }

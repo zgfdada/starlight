@@ -106,7 +106,8 @@ export class MinaService {
    * 播放指定URL
    * 先暂停当前播放（防止声音叠加），再根据设备型号选择播放接口
    */
-  async playURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata): Promise<boolean> {
+  async playURL(accountId: string, deviceId: string, url: string, song?: string | PlayMetadata,
+    isCurrent?: () => boolean): Promise<boolean> {
     const client = this.getClient(accountId);
     if (!client) {
       songloft.log.warn('[MinaService] playURL: no client for account: ' + accountId);
@@ -115,7 +116,7 @@ export class MinaService {
 
     try {
       // 播放前先暂停当前播放，防止小爱音箱出现两个声音叠加
-      await client.playerPause(deviceId);
+      if (!isCurrent) await client.playerPause(deviceId);
     } catch (e) {
       songloft.log.warn('[MinaService] Pre-pause before play failed, continuing: ' + String(e));
     }
@@ -128,6 +129,11 @@ export class MinaService {
       const keepLight = !!config.indicator_light_enabled;
       const customAudioId = config.default_cover_id;
       const lyricsEnabled = !!config.touchscreen_lyrics_enabled;
+      if (isCurrent) {
+        return isCurrent() && await client.playSegmentOnce(
+          deviceId, url, hardware, extraModels, keepLight, customAudioId, isCurrent,
+        );
+      }
       return await client.playByUrl(
         deviceId,
         url,
