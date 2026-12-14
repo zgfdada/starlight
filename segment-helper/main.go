@@ -26,7 +26,7 @@ const (
 	maxDownload = 128 << 20
 	maxLocal    = 512 << 20
 	cacheTTL    = time.Hour
-	budget      = 18 * time.Second
+	budget      = 45 * time.Second
 )
 
 var denied = errors.New("invalid or unsupported")
@@ -36,6 +36,7 @@ type request struct {
 	Duration float64
 	Offset   float64
 	Release  string
+	Verify   bool
 }
 type system struct {
 	music, data string
@@ -80,6 +81,11 @@ func parse(in io.Reader) (request, error) {
 			r.Duration, ok = value.(float64)
 		case "offset":
 			r.Offset, ok = value.(float64)
+		case "verify":
+			r.Verify, ok = value.(bool)
+			if !r.Verify {
+				return r, denied
+			}
 		case "release":
 			r.Release, ok = value.(string)
 		default:
@@ -100,6 +106,12 @@ func parse(in io.Reader) (request, error) {
 			return r, denied
 		}
 		return r, nil
+	}
+	if r.Verify {
+		if !seen["offset"] || r.Offset != 0 || !strings.HasPrefix(r.Source, "http") {
+			return r, denied
+		}
+		delete(seen, "verify")
 	}
 	if len(seen) != 3 || r.Source == "" || strings.TrimSpace(r.Source) != r.Source || len(r.Source) > 8192 || strings.IndexFunc(r.Source, func(ch rune) bool { return ch < 32 || ch == 127 }) >= 0 || !validTimes(r.Duration, r.Offset) {
 		return r, denied
@@ -267,8 +279,36 @@ func execute(ctx context.Context, in io.Reader, sys system) (string, string) {
 		defer cache.Remove(src)
 		defer f.Close()
 		if err := sys.downloader(ctx, r.Source, f); err != nil {
+			if errors.Is(err, rejectedAudio) {
+				return "", "invalid"
+			}
 			return "", "download"
 		}
+	}
+	if r.Verify {
+		format, e := demux(f)
+		if e != nil {
+			return "", "probe"
+		}
+		var buf limitedOutput
+		args := append(inputFlags(format), "-select_streams", "a:0", "-show_entries", "stream=codec_type,codec_name,duration:format=duration:format_tags=title,artist", "-of", "json", "-i", sourceFD)
+		if command(ctx, probeBin, f, &buf, args) != nil {
+			return "", "probe"
+		}
+		actual, e := parseProbe(buf.data.Bytes())
+		if e != nil || !compatible(r, actual) {
+			return "", "duration"
+		}
+		var doc struct {
+			Format struct {
+				Tags struct{ Title, Artist string }
+			}
+		}
+		if json.Unmarshal(buf.data.Bytes(), &doc) != nil {
+			return "", "probe"
+		}
+		payload, _ := json.Marshal(map[string]any{"verified": true, "title": doc.Format.Tags.Title, "artist": doc.Format.Tags.Artist})
+		return string(payload), ""
 	}
 	tmp := key + ".part"
 	out, err := cache.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
@@ -305,6 +345,10 @@ func run() int {
 		}
 		fmt.Printf("{\"error\":%q}\n", code)
 		return 1
+	}
+	if strings.HasPrefix(key, "{") {
+		fmt.Println(key)
+		return 0
 	}
 	if key == "" {
 		fmt.Println("{\"released\":true}")

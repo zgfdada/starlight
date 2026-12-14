@@ -120,6 +120,41 @@ describe('registerMusicHandlers', () => {
     vi.clearAllMocks();
   });
 
+  test('verifies versions concurrently without casting or downloading to library', async () => {
+    const { router, downloadRuntimes } = createHarness();
+    let active = 0, peak = 0;
+    vi.stubGlobal('songloft', { log: {info: vi.fn()}, command: {exec: async (_:string, args: string[], opt: {stdin:string}) => {
+      const row = JSON.parse(opt.stdin);
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      active--;
+      return {exitCode: 0, stdout: JSON.stringify({verified:true,title:row.duration===101?'bad':'Song'})};
+    }}});
+    try {
+      const candidates = [100,101,102,103].map(duration => ({duration,source_data:{platform:'kw',songInfo:{name:'Song'}}}));
+      const result = parseResponseBody(await router.handle(request('POST','/api/music/verify',{candidates})));
+      expect(result.data.passed.map((r:{index:number}) => r.index)).toEqual([0,2,3]);
+      expect(peak).toBe(3);
+      expect(downloadRuntimes.getMusicUrl).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  test('publishes the first playable result and returns only remaining versions', async () => {
+    const {router,provider} = createHarness();
+    const row=(await provider.search('x',1,1)).list[0];
+    vi.mocked(provider.search).mockResolvedValueOnce({list:[100,101].map(duration => ({...row,duration})),total:2});
+    vi.stubGlobal('songloft',{log:{info:vi.fn()},command:{exec:async () => ({exitCode:0,stdout:'{"verified":true}'})}});
+    try {
+      const first=parseResponseBody(await router.handle(request('POST','/api/music/search',{
+        keyword:'Song',source_id:'kw',playable_only:true,progressive:true,
+      }))).data;
+      expect(first.list).toHaveLength(1);
+      const next=parseResponseBody(await router.handle(request('POST','/api/music/check-more',{ticket:first.more}))).data;
+      expect(next.list).toHaveLength(1);
+      expect(next.list[0].duration).not.toBe(first.list[0].duration);
+    } finally {vi.unstubAllGlobals();}
+  });
+
   test('returns built-in platform list', async () => {
     const { router } = createHarness();
 

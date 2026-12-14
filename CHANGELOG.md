@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 增加可选的分批音源检查接口，普通搜索不需要提前解析歌曲。支持准备失败后重新取址、按播放任务确认音箱进度，并拒绝过期重试。
+
 ### Security
 
 - LX `/ah` rate limiting no longer trusts client-supplied `x-starlight-trust-proxy`; only host-injected `req.trustedProxy` honors forwarded client IPs.

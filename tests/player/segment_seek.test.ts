@@ -59,7 +59,7 @@ function fixture(songLyricResolver?: (track: PlayerSong) => Promise<string>) {
   const map = { getOrCreate: async () => manager, get: () => manager } as unknown as PlaylistManagerMap;
   registerDeviceHandlers(router, speaker as unknown as MinaService, {} as never, map);
   registerPlaylistHandlers(router, map, speaker as unknown as MinaService);
-  registerBridgeHandlers(router, new BridgeService({} as never, {} as never, speaker as unknown as MinaService, map));
+  registerBridgeHandlers(router, new BridgeService({} as never, {getMusicUrl:async () => 'https://audio.example.org/new.mp3'} as never, speaker as unknown as MinaService, map));
   const call = async (path: string, args: Record<string, unknown> = {}) => {
     const read = path.endsWith('/status');
     const result = await router.handle({
@@ -84,6 +84,50 @@ describe('managed segment seeking', () => {
     vi.restoreAllMocks();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('does not retry a duration mismatch', async () => {
+    const { call, speaker } = fixture();
+    prepare.mockRejectedValueOnce(Object.assign(new Error('duration'), {segmentCode:'duration'}));
+    const result = await call(bridgePath, {...preparedRequest,verify_start:true,
+      retry_source:{platform:'kw',quality:'320k',songInfo:{name:online.title}}});
+    expect(result.data.phase).toBe('duration');
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(speaker.playURL).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the same source once after a failed download and never replays a dispatch', async () => {
+    const { call, speaker } = fixture();
+    prepare.mockRejectedValueOnce(new Error('download'));
+    const req = {...preparedRequest, verify_start:true, retry_source:{
+      platform:'kw', quality:'320k', songInfo:{name:online.title,singer:online.artist}
+    }};
+    const result = await call(bridgePath, req);
+    expect(result.data).toMatchObject({prepared:true,phase:'dispatch'});
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+    const pending = call('/api/bridge/confirm-start',{epoch:result.data.epoch});
+    await vi.advanceTimersByTimeAsync(5500);
+    expect((await pending).data.confirmed).toBe(false);
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes only a failed preparation, observes device progress and rejects stale retries', async () => {
+    const { call, speaker } = fixture();
+    const req = { ...preparedRequest, verify_start: true };
+    prepare.mockRejectedValueOnce(new Error('timeout'));
+    const first = await call(bridgePath, req);
+    expect(first.data).toMatchObject({phase: 'prepare', prepared: false});
+    expect(speaker.playURL).not.toHaveBeenCalled();
+    const second = await call(bridgePath, {...req, retry_epoch: first.data.epoch});
+    expect(second.data).toMatchObject({phase: 'dispatch', prepared: true});
+    const probe = await call('/api/bridge/probe-start', {epoch:second.data.epoch});
+    expect(probe.data).toMatchObject({state: 'playing', position_ms: 5000});
+    for (const epoch of [first.data.epoch,second.data.epoch]) {
+      const blocked = await call(bridgePath, {...req, retry_epoch:epoch});
+      expect(blocked.data.phase).toBe('superseded');
+    }
+    expect(speaker.playURL).toHaveBeenCalledTimes(1);
   });
 
   it('prepares an opt-in remote track at zero and plays the MP3 exactly once with its original metadata', async () => {

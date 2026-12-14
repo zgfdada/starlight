@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"mime"
 	"net"
@@ -132,6 +133,8 @@ func checkRedirect(r *http.Request, via []*http.Request) error {
 	return nil
 }
 
+var rejectedAudio = errors.New("invalid audio response")
+
 func fetch(ctx context.Context, source string, dest io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil || !validURL(req.URL) {
@@ -149,7 +152,19 @@ func fetch(ctx context.Context, source string, dest io.Writer) error {
 		return denied
 	}
 	defer res.Body.Close()
-	return copyResponse(dest, res)
+	if res.StatusCode == http.StatusOK {
+		if res.ContentLength > maxDownload {
+			return rejectedAudio
+		}
+		if err := copyResponse(dest, res); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return denied
+			}
+			return rejectedAudio
+		}
+		return nil
+	}
+	return denied
 }
 
 func copyResponse(dest io.Writer, res *http.Response) error {
@@ -169,7 +184,7 @@ func copyResponse(dest io.Writer, res *http.Response) error {
 	}
 	n, err := io.Copy(dest, io.LimitReader(res.Body, res.ContentLength+1))
 	if err != nil || n != res.ContentLength {
-		return denied
+		return io.ErrUnexpectedEOF
 	}
 	return nil
 }

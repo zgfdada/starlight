@@ -29,7 +29,7 @@ describe('isolated seek transport', () => {
   it('only serves an issued handle and revokes it on release',async()=>{
     expect(serve(key)?.statusCode).toBe(404);
     const clip=await prepareSegment(original,100);
-    expect(exec).toHaveBeenCalledWith('seek-audio',[],{timeout:20000,
+    expect(exec).toHaveBeenCalledWith('seek-audio',[],{timeout:48000,
       stdin:JSON.stringify({source:'music/file.flac',offset:100,duration:266})});
     expect(serve(key)?.serveFile?.filePath).toBe('seek-cache/'+key+'.mp3');
     expect(serve(key,'HEAD')?.statusCode).toBe(200);

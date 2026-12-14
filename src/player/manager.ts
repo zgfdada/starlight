@@ -1141,12 +1141,12 @@ export class PlaylistManager {
   }
 
   /** Keep the existing queue untouched until the speaker accepts the new stream. */
-  async playPreparedRemote(song: PlayerSong): Promise<boolean> {
+  async playPreparedRemote(song: PlayerSong, audit?: { phase: string; url: string }): Promise<boolean> {
     if (song.type !== 'remote' || song.id !== 0 || !canSegment(song) || this.pauseVerificationsInFlight) return false;
-    return this.playSegment(0, song);
+    return this.playSegment(0, song, audit);
   }
 
-  private async playSegment(seconds: number, replacement?: PlayerSong): Promise<boolean> {
+  private async playSegment(seconds: number, replacement?: PlayerSong, audit?: { phase: string; url: string }): Promise<boolean> {
     const song = replacement ?? this.activeSong;
     if (!song || (!replacement && !this.canSeek()) || seconds > song.duration - 1) return false;
     const epoch = ++this.controlOperationEpoch;
@@ -1163,8 +1163,12 @@ export class PlaylistManager {
         transition = normalizeTransitionOffset(config.song_transition_offset);
       }
       // Old playback and its end timer remain live throughout preparation.
+      const started = Date.now();
+      if (audit) audit.phase = 'prepare';
       prepared = await prepareSegment(song, seconds);
+      songloft.log.info('[segment] ready elapsed_ms=' + (Date.now() - started));
       if (!isCurrent() || !prepared.url || isLoopbackPlaybackUrl(prepared.url)) return false;
+      if (audit) { audit.phase = 'dispatch'; audit.url = prepared.url; }
       const ok = await this.minaService.playURL(this.accountId, this.deviceId, prepared.url, {
         title: song.title || '',
         artist: song.artist || '',
@@ -1196,11 +1200,19 @@ export class PlaylistManager {
       releaseSegment(previous);
       if (replacement?.lyric_source) this.fillLyricsAround();
       return true;
-    } catch {
+    } catch (error) {
+      if (audit?.phase === 'prepare') {
+        const code = (error as {segmentCode?: string})?.segmentCode;
+        if (code && ['invalid','duration','probe','encode','cache','local'].includes(code)) {
+          audit.phase = code;
+        }
+      }
       songloft.log.warn('[PlaylistManager] Unable to prepare or play segment');
       return false;
     } finally {
-      releaseSegment(prepared);
+      // A lost acknowledgement must not invalidate an in-flight speaker GET.
+      // The helper already expires its own handle.
+      if (!audit || audit.phase !== 'dispatch' || !isCurrent()) releaseSegment(prepared);
     }
   }
 

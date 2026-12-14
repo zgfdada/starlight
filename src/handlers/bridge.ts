@@ -18,6 +18,9 @@ interface SongBody {
 interface SongsBody {
   songs?: unknown;
   prepare_audio?: boolean;
+  verify_start?: boolean;
+  retry_epoch?: number;
+  retry_source?: unknown;
 }
 
 interface PlayBody {
@@ -212,6 +215,20 @@ export function registerBridgeHandlers(router: Router, bridge: BridgeService): v
       );
     }));
 
+  router.post('/api/bridge/confirm-start', async (req) =>
+    runApi(() => {
+      const body = parseJsonBody<PlayBody & {epoch: number}>(req);
+      return bridge.confirmStart(requireString(body.account_id, 'account_id'),
+        requireString(body.device_id, 'device_id'), body.epoch);
+    }));
+
+  router.post('/api/bridge/probe-start', async (req) =>
+    runApi(() => {
+      const body = parseJsonBody<PlayBody & {epoch: number}>(req);
+      return bridge.probeStart(requireString(body.account_id, 'account_id'),
+        requireString(body.device_id, 'device_id'), body.epoch);
+    }));
+
   router.post('/api/bridge/play-songlist', async (req) =>
     runApi(() => {
       const body = parseJsonBody<PlayBody & SongsBody>(req);
@@ -226,11 +243,21 @@ export function registerBridgeHandlers(router: Router, bridge: BridgeService): v
           || row.duration < 8 || row.duration > 1200) {
           throw new StarlightError('BAD_REQUEST', 'prepare_audio requires one resolved remote track and its duration');
         }
+        if (body.retry_source) {
+          const track = requireSpeakerQueueSongs(body.songs, true)[0] as ResolvedSpeakerSong;
+          const source = requireSong({...row, source_data: body.retry_source});
+          if (body.verify_start !== true || body.retry_epoch !== undefined
+              || source.source_data.songInfo.name !== track.title) {
+            throw new StarlightError('BAD_REQUEST', 'expected matching recording');
+          }
+          return bridge.playChecked(requireString(body.account_id, 'account_id'),
+            requireString(body.device_id, 'device_id'), track, source);
+        }
         return bridge.playSonglistOnSpeaker(
           requireString(body.account_id, 'account_id'),
           requireString(body.device_id, 'device_id'),
           requireSpeakerQueueSongs(body.songs, true),
-          true,
+          true, body.verify_start === true, body.retry_epoch,
         );
       }
       return bridge.playSonglistOnSpeaker(

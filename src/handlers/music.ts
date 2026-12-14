@@ -1,3 +1,4 @@
+import { randomHex } from '../utils/crypto';
 import { parseQuery } from '@songloft/plugin-sdk';
 import type { HTTPRequest, Router } from '@songloft/plugin-sdk';
 import { parseJsonBody } from '../system/body';
@@ -9,10 +10,12 @@ import type { MusicPlatformProvider } from '../music/platforms/types';
 import { resolveMusicLyric } from '../music/platforms/lyrics';
 import type { RuntimeManager } from '../music/runtime_manager';
 import type { SourceManager } from '../music/source_manager';
-import type { LxSongInfo, MusicPlatform } from '../music/types';
+import type { LxSongInfo, MusicPlatform, SearchResultSong } from '../music/types';
 import { registerSourceCrudRoutes } from './sources_crud';
 
 interface SearchBody {
+  playable_only?: boolean;
+  progressive?: boolean;
   keyword?: unknown;
   source_id?: unknown;
   quality?: unknown;
@@ -135,14 +138,145 @@ export function registerMusicHandlers(
 
   router.get('/api/music/platforms', async () => runApi(() => platforms.all()));
 
+  // Hold only unresolved source metadata. Never retain signed audio links.
+  const pages = new Map<string,Promise<{list:SearchResultSong[]}>>();
+  router.post('/api/music/check-more', async req => runApi(async () => {
+    const id = stringField(parseJsonBody<{ticket:string}>(req).ticket);
+    const page = pages.get(id);
+    if (!page) throw new StarlightError('BAD_REQUEST','结果已过期');
+    pages.delete(id);
+    return page;
+  }));
+
+  const pending = new Map<string, SearchResultSong[]>();
+  router.post('/api/music/check-status', async req => runApi(async () => {
+    const id = stringField(parseJsonBody<{ticket:string}>(req).ticket);
+    const batch = pending.get(id);
+    if (!batch) throw new StarlightError('BAD_REQUEST','核验已过期，请重新搜索');
+    pending.delete(id);
+    return checkedPage(batch,false);
+  }));
+
+  async function checkedPage(batch: SearchResultSong[], allowFollowup: boolean) {
+    const {passed,statuses} = await verifyBatch(batch);
+    const list = passed.map(({index,url}) => ({...batch[index], verified_url:url}));
+    const uncertain = batch.filter((_,i) => statuses[i] === 'unconfirmed');
+    let ticket: string | undefined;
+    if (allowFollowup && !list.length && uncertain.length && pending.size < 16) {
+      const key = randomHex(16);
+      pending.set(key, uncertain.slice(0,3));
+      setTimeout(() => pending.delete(key), 60000);
+      ticket = key;
+    }
+    return {list,total:list.length,checked:batch.length,statuses,ticket};
+  }
+
   router.post('/api/music/search', async (req) =>
     runApi(async () => {
       const body = parseJsonBody<SearchBody>(req);
       const provider = providerFor(platforms, body.source_id);
       const quality = stringField(body.quality);
-      const result = await provider.search(requireKeyword(body.keyword), page(body.page), pageSize(body.page_size));
-      return applyRequestedQuality(result, quality);
+      const searchResult = await provider.search(requireKeyword(body.keyword), page(body.page), pageSize(body.page_size));
+      const ranked = applyRequestedQuality(searchResult, quality);
+      if (body.playable_only !== true) return ranked;
+      const batch = ranked.list.slice(0,6);
+      if (!batch.length) return {list:[],total:0,checked:0};
+      if (!body.progressive || batch.length < 2 || pages.size >= 16) return checkedPage(batch,true);
+      let publish!: (value: {index:number; url:string}) => void;
+      const first = new Promise<{index:number; url:string}>(resolve => {publish = resolve;});
+      const all = verifyBatch(batch,publish);
+      const result = await Promise.race([first,all]);
+      if ('index' in result) {
+        const more = randomHex(16);
+        pages.set(more,all.then(({passed}) => ({
+          list: passed.filter(hit => hit.index !== result.index)
+            .map(({index,url}) => ({...batch[index], verified_url:url})),
+        })));
+        setTimeout(() => pages.delete(more),60000);
+        return {list:[{...batch[result.index],verified_url:result.url}],total:1,more};
+      }
+      const uncertain = batch.filter((_,i) => result.statuses[i] === 'unconfirmed');
+      let ticket: string | undefined;
+      if (uncertain.length && pending.size < 16) {
+        const key = randomHex(16);
+        pending.set(key, uncertain.slice(0,3));
+        setTimeout(() => pending.delete(key),60000);
+        ticket = key;
+      }
+      return {list:[],total:0,checked:batch.length,statuses:result.statuses,ticket};
     }));
+
+  router.post('/api/music/verify', async (req) => runApi(async () => {
+    const { candidates } = parseJsonBody<{ candidates: Array<UrlBody & { duration: number }> }>(req);
+    return verifyBatch(candidates);
+  }));
+
+  async function verifyBatch(candidates: Array<UrlBody & { duration: number }>, publish?: (hit:{index:number;url:string}) => void) {
+    if (!Array.isArray(candidates) || !candidates.length || candidates.length > 6) {
+      throw new StarlightError('BAD_REQUEST', '请选择 1 至 6 个版本');
+    }
+    const until = Date.now() + 18500;
+    const statuses = candidates.map(() => 'unconfirmed');
+    let cursor = 0;
+    const passed: Array<{ index: number; url: string }> = [];
+    async function check(index: number) {
+      const row = candidates[index];
+      const platform = stringField(row?.source_data?.platform);
+      const info = row?.source_data?.songInfo as LxSongInfo;
+      if (!info?.name || !platforms.get(platform) || !Number.isFinite(row.duration)
+          || row.duration < 8 || row.duration > 1200) {
+        statuses[index] = 'unsupported';
+        return;
+      }
+      for (const quality of ['320k', '128k']) {
+        if (Date.now() >= until) return;
+        try {
+          const url = await runtimes.getMusicUrl(platform, quality, info, {
+            operation: 'playback', title: info.name, artist: info.singer,
+          });
+          const left = until - Date.now();
+          if (!url || left < 500 || !/^https?:\/\//i.test(url)) continue;
+          const result = await songloft.command.exec('seek-audio', [], {
+            timeout: Math.min(left, 14000),
+            stdin: JSON.stringify({source: url, duration: row.duration, offset: 0, verify: true}),
+          });
+          const tags = JSON.parse(result.stdout);
+          if (result.exitCode !== 0) {
+            if (['invalid','duration','probe'].includes(tags.error)) {
+              statuses[index] = tags.error;
+              return;
+            }
+            continue;
+          }
+          if (!tags.verified) continue;
+          statuses[index] = 'mismatch';
+          const norm = (v: string) => String(v || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}]/gu, '');
+          if (tags.title && norm(tags.title) !== norm(info.name)) return;
+          if (tags.artist && info.singer && norm(tags.artist) !== norm(info.singer)
+              && norm(tags.artist.replace(/[（(][^()（）]+[）)]$/, '')) !== norm(info.singer)) return;
+          statuses[index] = 'verified';
+          passed.push({ index, url });
+          publish?.({index,url});
+          return;
+        } catch { /* An unavailable recording must not hide another one. */ }
+      }
+    }
+    async function worker() {
+      while (cursor < candidates.length && Date.now() < until) await check(cursor++);
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(Array.from({ length: Math.min(3, candidates.length) }, worker)),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, until - Date.now())); }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    passed.sort((a,b) => a.index - b.index);
+    songloft.log.info('[music] verified=' + passed.length + '/' + candidates.length + ' states=' + statuses.join(','));
+    return { passed: passed.slice(), statuses: statuses.slice() };
+  }
 
   router.post('/api/music/url', async (req) =>
     runRawJson(async () => {

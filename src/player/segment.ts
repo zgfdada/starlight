@@ -2,6 +2,10 @@ import type { HTTPRequest, HTTPResponse } from '@songloft/plugin-sdk';
 import type { PlayerSong } from './manager';
 import { getHostBaseUrl } from '../utils/http';
 
+const requested = new Set<string>();
+export function segmentRequested(url: string): boolean {
+  return requested.has(url.split('/').pop()?.replace(/\.mp3$/, '') ?? '');
+}
 const handles = new Map<string, () => void>();
 let busy = false;
 const external = (s: string) => /^https?:\/\/[A-Za-z0-9.-]+(?::(?:80|443))?\/[^\s#]{1,8192}$/.test(s)
@@ -23,6 +27,7 @@ export function serveSegment(req: HTTPRequest): HTTPResponse | null {
   if (!match || !handles.has(match[1]) || !['HEAD', 'GET'].includes(req.method)) {
     return { statusCode: 404, body: '' };
   }
+  if (req.method === 'GET') requested.add(match[1]);
   return {
     statusCode: 200,
     headers: { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, no-store' },
@@ -32,9 +37,17 @@ export function serveSegment(req: HTTPRequest): HTTPResponse | null {
 
 async function helper(input: object): Promise<string> {
   const result = await songloft.command.exec('seek-audio', [], {
-    timeout: 20000, stdin: JSON.stringify(input),
+    timeout: 48000, stdin: JSON.stringify(input),
   });
-  if (result.exitCode !== 0) throw new Error('Audio segment unavailable');
+  if (result.exitCode !== 0) {
+    let code = 'helper';
+    try {
+      const value = JSON.parse(result.stdout).error;
+      if (typeof value === 'string' && /^(download|timeout|invalid|probe|duration|encode|cache|local)$/.test(value)) code = value;
+    } catch { /* never log raw provider errors */ }
+    songloft.log.warn('[segment] failure=' + code);
+    throw Object.assign(new Error('Audio segment unavailable'), { segmentCode: code });
+  }
   return result.stdout;
 }
 
@@ -63,6 +76,7 @@ export async function prepareSegment(song: PlayerSong, seconds: number): Promise
     if (typeof key !== 'string' || !/^[a-f0-9]{48}$/.test(key)) throw new Error('Invalid segment');
     const release = () => {
       if (!handles.delete(key)) return;
+      requested.delete(key);
       clearTimeout(expire);
       void helper({release: key}).catch(() => songloft.log.warn('Audio segment cleanup deferred'));
     };

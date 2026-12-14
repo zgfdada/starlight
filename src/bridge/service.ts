@@ -9,6 +9,7 @@ import { updateHostSongLyrics } from '../music/host_lyrics';
 import { toRemoteSong, type RemoteSongPayload } from './mapper';
 import { MinaService } from '../service/service';
 import type { PlayerSong, PlaylistManagerMap } from '../player/manager';
+import { segmentRequested } from '../player/segment';
 import { URLBuilder } from '../player/url_builder';
 import { normalizeHostBaseUrl, requireHostBaseUrl } from '../utils/http';
 import {
@@ -503,7 +504,61 @@ export class BridgeService {
     return { url: fallbackUrl };
   }
 
-  async playSonglistOnSpeaker(accountId: string, deviceId: string, songs: SpeakerQueueEntry[], prepareAudio = false): Promise<{ urls: string[]; prepared?: boolean }> {
+  private readonly attempts = new WeakMap<object, {epoch: number; phase: string; url: string}>();
+
+  async probeStart(account: string, device: string, epoch: number) {
+    const manager = this.playlistManagerMap?.get(account, device);
+    const attempt = manager && this.attempts.get(manager);
+    if (!manager || !attempt || attempt.epoch !== epoch || manager.getControlEpoch() !== epoch
+        || attempt.phase !== 'dispatch') return {state: 'superseded'};
+    // Read MiNA directly. The UI status cache advances even if no audio is playing.
+    const raw = await this.minaService.getPlayerStatus(account, device);
+    if (manager.getControlEpoch() !== epoch) return {state: 'superseded'};
+    let info;
+    try { info = JSON.parse(raw?.data?.info); } catch { return {state: 'unknown'}; }
+    const position = info?.play_song_detail?.position;
+    const state = info?.status === 1 ? 'playing' : info?.status === 2 ? 'paused'
+      : info?.status === 0 ? 'stopped' : 'unknown';
+    return {state, requested: segmentRequested(attempt.url),
+      position_ms: Number.isFinite(position) && position >= 0 ? position : null};
+  }
+
+  // A retry is safe only while the same preparation still owns the player.
+  async playChecked(account: string, device: string, track: ResolvedSpeakerSong, source: SearchResultSong) {
+    const play = (url: string, epoch?: number) => this.playSonglistOnSpeaker(
+      account, device, [{...track, playback_url: url}], true, true, epoch);
+    const first = await play(track.playback_url);
+    if (first.phase !== 'prepare' || first.prepared || first.epoch === undefined) return first;
+    const {platform, songInfo} = source.source_data;
+    for (const quality of ['320k','128k'] as const) {
+      let url;
+      try {
+        url = await this.runtimes.getMusicUrl(platform, quality, songInfo, {
+          operation: 'playback', title: track.title, artist: track.artist,
+        });
+      } catch { continue; }
+      if (!url || !/^https?:\/\//i.test(url)) continue;
+      songloft.log.info('[bridge] retry after preparation failure');
+      return play(url, first.epoch);
+    }
+    return {...first, phase:'resolve'};
+  }
+
+  async confirmStart(account: string, device: string, epoch: number) {
+    let previous: number | undefined;
+    for (let i=0; i<5; i++) {
+      if (i) await new Promise(resolve => setTimeout(resolve, 1100));
+      const sample = await this.probeStart(account, device, epoch);
+      if (sample.state === 'superseded') return {confirmed:false, phase:'superseded'};
+      if (sample.requested && sample.state === 'playing' && typeof sample.position_ms === 'number') {
+        if (previous !== undefined && sample.position_ms > previous) return {confirmed:true};
+        previous = sample.position_ms;
+      }
+    }
+    return {confirmed:false, phase:'unconfirmed'};
+  }
+
+  async playSonglistOnSpeaker(accountId: string, deviceId: string, songs: SpeakerQueueEntry[], prepareAudio = false, verify = false, retryEpoch?: number): Promise<{ urls: string[]; prepared?: boolean; phase?: string; epoch?: number }> {
     if (songs.length === 0) {
       throw new StarlightError('BAD_REQUEST', 'songs must not be empty');
     }
@@ -521,6 +576,27 @@ export class BridgeService {
       if (only.lyric_source) song.lyric_source = only.lyric_source;
       const current = this.playlistManagerMap.get(accountId, deviceId);
       const manager = current ?? await this.playlistManagerMap.getOrCreate(accountId, deviceId, true);
+      if (verify) {
+        const prior = this.attempts.get(manager);
+        const before = manager.getControlEpoch();
+        const stale = {urls: [], prepared: false, phase: 'superseded'};
+        if ((!current && before !== 0) || manager !== this.playlistManagerMap.get(accountId, deviceId)) return stale;
+        if (retryEpoch !== undefined) {
+          if (!prior || before !== retryEpoch || prior.epoch !== retryEpoch) return stale;
+          if (prior.phase === 'dispatch') {
+            const status = await this.probeStart(accountId, deviceId, retryEpoch);
+            if (!['paused', 'stopped'].includes(status.state) || status.requested !== false
+                || manager.getControlEpoch() !== before) return stale;
+          } else if (prior.phase !== 'prepare') return stale;
+        }
+        const audit = {epoch: before + 1, phase: 'invalid', url: ''};
+        this.attempts.set(manager, audit);
+        const started = Date.now();
+        const ok = await manager.playPreparedRemote(song, audit);
+        if (manager.getControlEpoch() !== audit.epoch || this.attempts.get(manager) !== audit) return stale;
+        songloft.log.info('[bridge] phase=' + audit.phase + ' accepted=' + ok + ' elapsed_ms=' + (Date.now()-started));
+        return {urls: [], prepared: ok, phase: audit.phase, epoch: audit.epoch};
+      }
       if ((!current && manager.getControlEpoch() !== 0)
         || manager !== this.playlistManagerMap.get(accountId, deviceId)
         || !await manager.playPreparedRemote(song)) {
